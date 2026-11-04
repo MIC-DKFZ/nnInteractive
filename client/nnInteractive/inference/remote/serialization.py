@@ -50,6 +50,15 @@ _ID_CODEC = {v: k for k, v in _CODEC_ID.items()}
 # Fraction of each axis used for the center crop that the filter heuristic compresses.
 _SELECT_FILTER_CROP_FRACTION = 0.25
 
+# Filter pipelines the heuristic tries, in order (ties go to the earlier one). SHUFFLE+BYTEDELTA (blosc2 >= 2.2 on
+# both ends) stores the byte planes of neighbouring values as differences; it wins on smooth data such as int16 MRI
+# (-12%) or CT and light-sheet images (-3..-7%), and the trial leaves it out where it does not help.
+_FILTER_CANDIDATES = (
+    (blosc2.Filter.NOFILTER,),
+    (blosc2.Filter.SHUFFLE,),
+    (blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA),
+)
+
 
 def _compress_all(
     raw: memoryview, total: int, codec: blosc2.Codec, clevel: int, filters: list, nthreads: Optional[int], typesize: int
@@ -67,13 +76,15 @@ def _compress_all(
     return size
 
 
-def _select_filter(arr: np.ndarray, codec: blosc2.Codec, clevel: int, nthreads: Optional[int]) -> "blosc2.Filter":
-    """Pick NOFILTER vs SHUFFLE for ``arr`` by trial-compressing a small centered crop.
+def _select_filters(arr: np.ndarray, codec: blosc2.Codec, clevel: int, nthreads: Optional[int]) -> list:
+    """Pick the filter pipeline of ``_FILTER_CANDIDATES`` (NOFILTER, SHUFFLE, SHUFFLE+BYTEDELTA) that
+    compresses a small centered crop of ``arr`` best.
 
     Uses ``compress2`` on the raw bytes — exactly the path pack_array takes — so the decision
     is consistent with how the whole array is actually compressed. The crop is
     ``_SELECT_FILTER_CROP_FRACTION`` of each axis (centered), keeping the trial cheap and
-    representative (lands on foreground). Ties go to NOFILTER; any failure falls back to it.
+    representative (lands on foreground). Ties go to the earlier candidate (NOFILTER first); any
+    failure falls back to NOFILTER.
     """
     try:
         crop_shape = [max(1, int(s * _SELECT_FILTER_CROP_FRACTION)) for s in arr.shape]
@@ -83,17 +94,17 @@ def _select_filter(arr: np.ndarray, codec: blosc2.Codec, clevel: int, nthreads: 
         total = raw.nbytes
         typesize = crop.dtype.itemsize
 
-        best_filter, best_bytes = blosc2.Filter.NOFILTER, None
-        for f in (blosc2.Filter.NOFILTER, blosc2.Filter.SHUFFLE):
-            cb = _compress_all(raw, total, codec, clevel, [f], nthreads, typesize)
+        best_filters, best_bytes = [blosc2.Filter.NOFILTER], None
+        for candidate in _FILTER_CANDIDATES:
+            cb = _compress_all(raw, total, codec, clevel, list(candidate), nthreads, typesize)
             if best_bytes is None or cb < best_bytes:
-                best_bytes, best_filter = cb, f
-        return best_filter
+                best_bytes, best_filters = cb, list(candidate)
+        return best_filters
     except Exception as e:
         from warnings import warn
 
-        warn(f"_select_filter failed ({e!r}); falling back to NOFILTER.")
-        return blosc2.Filter.NOFILTER
+        warn(f"_select_filters failed ({e!r}); falling back to NOFILTER.")
+        return [blosc2.Filter.NOFILTER]
 
 
 def pack_array(
@@ -106,8 +117,8 @@ def pack_array(
     """Serialize a numpy array to a self-describing compressed byte string.
 
     ``filters`` is the blosc2 filter pipeline to apply. If ``None`` (the default), the
-    better of NOFILTER/SHUFFLE is auto-selected by trial-compressing a cheap, representative
-    slab — appropriate for images, whose optimum depends on the data. Callers that already
+    best of NOFILTER, SHUFFLE and SHUFFLE+BYTEDELTA is auto-selected by trial-compressing a cheap,
+    representative slab — appropriate for images, whose optimum depends on the data. Callers that already
     know the optimum (interactions and segmentations compress best with NOFILTER) should pass
     ``[blosc2.Filter.NOFILTER]`` to skip the selection. The chosen filter is self-describing
     inside the blosc2 frame, so unpack_array (decompress2) needs no changes.
@@ -155,9 +166,9 @@ def pack_array(
     typesize = arr.dtype.itemsize
 
     if filters is None:
-        # Auto-select the better filter from a small centered crop, using the same
+        # Auto-select the best filter pipeline from a small centered crop, using the same
         # compress2 path as below for consistency.
-        filters = [_select_filter(arr, codec, clevel, nthreads)]
+        filters = _select_filters(arr, codec, clevel, nthreads)
 
     extra = {} if nthreads is None else {"nthreads": nthreads}
     parts = [header, shape_bytes, struct.pack("<I", nchunks)]
