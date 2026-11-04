@@ -50,6 +50,12 @@ from nnInteractive.inference.remote._protocol import (
 )
 from nnInteractive.inference.remote.serialization import pack_array, unpack_array
 
+# ZSTD level of the image upload (set_image; the filter is still picked per image by pack_array's trial). Level 1
+# instead of pack_array's default 3 compresses images 1.5-3x faster (CT, MRI and microscopy images, 8 and 32 threads)
+# at sizes 2% smaller to 3% larger. Masks and segmentations keep level 3: level 1 makes them 17-43% larger and is
+# no faster on them.
+_IMAGE_UPLOAD_CLEVEL = 1
+
 
 def _compression_threads() -> int:
     """blosc2 thread count for client-side upload compression.
@@ -373,7 +379,7 @@ class nnInteractiveRemoteInferenceSession:
         resp = self._post_binary(
             PATH_SET_IMAGE,
             meta,
-            pack_array(image, nthreads=_compression_threads()),
+            pack_array(image, clevel=_IMAGE_UPLOAD_CLEVEL, nthreads=_compression_threads()),
             timeout=self._set_image_timeout,
         )
         info = resp.json()
