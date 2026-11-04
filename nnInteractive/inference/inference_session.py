@@ -420,6 +420,23 @@ class nnInteractiveInferenceSession:
             bbox.append([int(nonzero[0]), int(nonzero[-1]) + 1])
         return bbox
 
+    def _blosc2_nonzero_chunk_boxes(self, channels) -> List[tuple]:
+        """Slicers of the chunks of the blosc2 interactions in ``channels`` that may hold nonzero values, from the
+        chunk metadata alone (nothing is decompressed). blosc2 stores a chunk of zeros, from blosc2.zeros or written
+        later, as a special chunk without data, and those are left out. Interactions are sparse: on a
+        8x1100x512x512 image with a few prompts and a segmentation, ~150 of 9216 chunks."""
+        arr = self.interactions
+        grid = [-(-s // c) for s, c in zip(arr.shape, arr.chunks)]
+        empty = (blosc2.SpecialValue.ZERO, blosc2.SpecialValue.UNINIT)
+        boxes = []
+        for info in arr.schunk.iterchunks_info():
+            if info.special in empty:
+                continue
+            idx = np.unravel_index(info.nchunk, grid)
+            if idx[0] in channels:
+                boxes.append(tuple(slice(i * c, min((i + 1) * c, s)) for i, c, s in zip(idx, arr.chunks, arr.shape)))
+        return boxes
+
     def _compute_prev_seg_positive_bbox(self) -> Optional[List[List[int]]]:
         prev_seg_ch = self._get_prev_seg_channel()
         spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
@@ -427,6 +444,17 @@ class nnInteractiveInferenceSession:
         occupancy_x = np.zeros(spatial_shape[0], dtype=bool)
         occupancy_y = np.zeros(spatial_shape[1], dtype=bool)
         occupancy_z = np.zeros(spatial_shape[2], dtype=bool)
+        if not isinstance(self.interactions, torch.Tensor):
+            # blosc2: only the chunks that are not all zeros (19x faster than reading the whole channel on a
+            # 1100x512x512 image with one segmented object)
+            for box in self._blosc2_nonzero_chunk_boxes({prev_seg_ch}):
+                slab = np.asarray(self.interactions[box])[0] > 0.5
+                if not slab.any():
+                    continue
+                occupancy_x[box[1]] |= np.any(slab, axis=(1, 2))
+                occupancy_y[box[2]] |= np.any(slab, axis=(0, 2))
+                occupancy_z[box[3]] |= np.any(slab, axis=(0, 1))
+            return self._occupancies_to_bbox((occupancy_x, occupancy_y, occupancy_z))
         chunk_depth = 64
         for d0 in range(0, spatial_shape[0], chunk_depth):
             d1 = min(spatial_shape[0], d0 + chunk_depth)
@@ -436,8 +464,10 @@ class nnInteractiveInferenceSession:
             occupancy_x[d0:d1] |= np.any(slab, axis=(1, 2))
             occupancy_y |= np.any(slab, axis=(0, 2))
             occupancy_z |= np.any(slab, axis=(0, 1))
+        return self._occupancies_to_bbox((occupancy_x, occupancy_y, occupancy_z))
 
-        occupancies = (occupancy_x, occupancy_y, occupancy_z)
+    @staticmethod
+    def _occupancies_to_bbox(occupancies) -> Optional[List[List[int]]]:
         bbox = []
         for occ in occupancies:
             indices = np.flatnonzero(occ)
@@ -506,8 +536,16 @@ class nnInteractiveInferenceSession:
         # nonzero, so it needs no new interaction regions; with undo on, recording whole channels marks them whole
         # anyway (conservative, and this fires only every few hundred prompts).
         self._record_interactions_channels(channels_to_scale)
-        for ch in channels_to_scale:
-            self.interactions[ch] *= scale
+        if isinstance(self.interactions, torch.Tensor):
+            for ch in channels_to_scale:
+                self.interactions[ch] *= scale
+        else:
+            # blosc2: zeros stay zeros, so only the chunks that are not all zeros are scaled, with the same fp16
+            # arithmetic as interactions[ch] *= scale (49x faster for 7 sparse 1100x512x512 channels: 12.8 -> 0.26 s)
+            for box in self._blosc2_nonzero_chunk_boxes(set(channels_to_scale)):
+                values = self.interactions[box]
+                values *= scale
+                self.interactions[box] = values
         self.current_interaction_intensity = self._interaction_renorm_target
 
     def _interactions_inplace_maximum(self, channel_idx: int, int_slicer, new_values) -> None:

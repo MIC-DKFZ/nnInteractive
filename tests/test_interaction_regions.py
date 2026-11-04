@@ -371,7 +371,10 @@ REVIEWED_INTERACTIONS_METHODS = {
     "add_point_interaction": "place_point calls before_write -> _record_interactions_region",
     "_paste_interactions": "records unless record_undo=False (see RECORD_SKIPPING_CALLS)",
     # write, but cannot create nonzero voxels
-    "_renormalize_interactions_if_needed": "scales in place; records whole channels when undo is on",
+    "_renormalize_interactions_if_needed": (
+        "scales in place (blosc2: only the chunks that are not all zeros; zeros stay zeros); records whole channels "
+        "when undo is on"
+    ),
     "reset_interactions": "zeroes everything and clears the regions",
     "_restore_undo_record": "restores pre-images; undo() unions the regions with the ones from before",
     "_reset_session": "drops the interactions and the regions",
@@ -379,6 +382,7 @@ REVIEWED_INTERACTIONS_METHODS = {
     # read only
     "__init__": "sets it to None",
     "_compute_prev_seg_positive_bbox": "read",
+    "_blosc2_nonzero_chunk_boxes": "read (chunk metadata only)",
     "_get_non_prev_seg_channels": "shape",
     "_blosc2_staging_available": "type check",
     "_blosc2_channel_to_device": "read",
