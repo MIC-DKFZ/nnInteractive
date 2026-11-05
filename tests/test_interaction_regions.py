@@ -390,7 +390,6 @@ REVIEWED_INTERACTIONS_METHODS = {
     "_read_interactions_region": "read",
     "_record_paste_pre_images_ahead": "records (adds the region ahead of the paste)",
     "_build_refinement_local_cache": "shape",
-    "_new_interactions_read_buffer": "type check",
     "_record_interactions_region": "THE recording function",
     "_record_interactions_channels": "records whole channels",
     "_predict": "cratio print",

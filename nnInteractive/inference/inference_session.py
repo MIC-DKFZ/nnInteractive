@@ -612,13 +612,8 @@ class nnInteractiveInferenceSession:
         stager.copy_into(src, dst)
 
     def _blosc2_staging_available(self) -> bool:
-        """blosc2 crops can be decompressed straight into the pinned staging buffer (CUDA, pinned memory usable,
-        blosc2 build with decompress-into-buffer)."""
-        return (
-            not isinstance(self.interactions, torch.Tensor)
-            and hasattr(self.interactions, "get_slice_numpy")
-            and get_stager(self.device) is not None
-        )
+        """blosc2 crops can be decompressed straight into the pinned staging buffer (CUDA, pinned memory usable)."""
+        return isinstance(self.interactions, blosc2.NDArray) and get_stager(self.device) is not None
 
     def _blosc2_channel_to_device(
         self, channel: int, valid: list[list[int]], out: torch.Tensor | None = None
@@ -637,7 +632,7 @@ class nnInteractiveInferenceSession:
             # lo/hi: the block of ``out`` to produce, local to ``valid``
             start = (channel, *[lb + i for lb, i in zip(lbs, lo)])
             stop = (channel + 1, *[lb + i for lb, i in zip(lbs, hi)])
-            self.interactions.get_slice_numpy(view[None], (start, stop))
+            self.interactions.read_into(view[None], tuple(slice(a, b) for a, b in zip(start, stop)))
 
         get_stager(self.device).fill_to(out, fill)
         return out
@@ -719,8 +714,10 @@ class nnInteractiveInferenceSession:
         - dense tensor: the CPU view is copied into ``dst`` (through the pinned staging buffer for the device).
         - blosc2 to the device with pinned staging: each channel is decompressed straight into pinned memory and
           on to ``dst`` (_blosc2_channel_to_device), no host copy of the region.
-        - blosc2 otherwise: one channel at a time, decompressed directly into ``dst`` where that is a contiguous
-          CPU region, else into the reusable read buffer (when it fits) and copied from there.
+        - blosc2 into a CPU ``dst``: all channels in one call, decompressed straight into ``dst``
+          (``NDArray.read_into``), also where it is a strided view.
+        - blosc2 to the device without pinned staging: one channel at a time, decompressed into the reusable read
+          buffer (when it fits) and copied from there.
         ``dst`` never aliases the stored interactions, so callers may modify it in place.
         """
         if dst.numel() == 0:
@@ -742,24 +739,21 @@ class nnInteractiveInferenceSession:
             for i, c in enumerate(range(c0, c1)):
                 self._blosc2_channel_to_device(c, valid, out=dst[i])
             return
-        can_decompress_into = hasattr(self.interactions, "get_slice_numpy")
+        if dst.device.type == "cpu":
+            self.interactions.read_into(dst.numpy(), (slice(c0, c1), *spatial))
+            return
         shape = [ub - lb for lb, ub in valid]
         n = int(np.prod(shape, dtype=np.int64))
+        buffer = self._interactions_read_buffer
         for i, c in enumerate(range(c0, c1)):
-            key = ((c, *[lb for lb, _ in valid]), (c + 1, *[ub for _, ub in valid]))
-            out = dst[i]
-            if can_decompress_into and out.device.type == "cpu" and out.is_contiguous():
-                self.interactions.get_slice_numpy(out.numpy()[None], key)
-                continue
-            buffer = self._interactions_read_buffer
-            if can_decompress_into and buffer is not None and n <= buffer.size:
+            if buffer is not None and n <= buffer.size:
                 # a view into the shared read buffer: consumed by the (synchronous) copy before the next channel
                 region = buffer[:n].reshape(1, *shape)
-                self.interactions.get_slice_numpy(region, key)
+                self.interactions.read_into(region, (slice(c, c + 1), *spatial))
                 region = region[0]
             else:
                 region = np.asarray(self.interactions[(c, *spatial)])
-            copy(torch.from_numpy(region), out)
+            copy(torch.from_numpy(region), dst[i])
 
     def _read_interactions_region(self, channel: int, valid: List[List[int]]) -> torch.Tensor:
         """Interaction channel ``channel`` over the in-image region ``valid`` as a tensor on the compute device,
@@ -1208,21 +1202,17 @@ class nnInteractiveInferenceSession:
 
         Interaction crops are read one channel at a time (_interactions_region_into), so the buffer holds ONE
         channel of the largest network-input crop: the patch size scaled by the maximum autozoom factor, capped to
-        the image size. Only allocated for the blosc2 backend that exposes the decompress-into-buffer method and
-        cannot decompress straight into pinned staging memory; the dense-tensor backend returns views and needs
-        no buffer.
+        the image size. Only allocated for the blosc2 backend on a device without pinned staging memory: with
+        staging, crops are decompressed straight into it, and CPU sessions decompress them straight into their
+        destination (``NDArray.read_into``). The dense-tensor backend returns views and needs no buffer.
         """
         if self._interactions_storage_resolved != "blosc2":
             return None
         if self._blosc2_staging_available():
             # blosc2 crops are decompressed straight into the pinned staging buffer (_blosc2_channel_to_device)
             return None
-        if not hasattr(self.interactions, "get_slice_numpy"):
-            print(
-                "WARNING: this blosc2 build has no NDArray.get_slice_numpy; cannot reuse a "
-                "decompression buffer for interaction crops. Falling back to a fresh allocation on "
-                "every read (slower). Consider updating blosc2."
-            )
+        if self.device.type == "cpu":
+            # every crop lands on the CPU and is decompressed straight into its destination (_interactions_region_into)
             return None
         max_valid = [
             min(round(p * self.MAX_AUTOZOOM_FACTOR), s)
@@ -1497,15 +1487,19 @@ class nnInteractiveInferenceSession:
             else:
                 dst[slicer] = 0
             return
+        # pre-images are blosc2 arrays (_compress_pre_image, _record_interactions_region)
+        if isinstance(dst, np.ndarray):
+            # numpy target buffer: decompress straight into the region, no temporary
+            pre_image.read_into(dst[slicer])
+            return
         if not isinstance(dst, torch.Tensor):
-            # numpy target buffer or blosc2 interactions
+            # blosc2 interactions
             dst[slicer] = self._decompress_pre_image(pre_image)
             return
         view = dst[slicer]
-        if view.device.type == "cpu" and view.is_contiguous() and hasattr(pre_image, "get_slice_numpy"):
-            # e.g. a whole dense channel: decompress straight into it, no temporary
-            view_np = view.numpy()
-            pre_image.get_slice_numpy(view_np, ((0,) * view_np.ndim, tuple(view_np.shape)))
+        if view.device.type == "cpu":
+            # decompress straight into the region (contiguous or not), no temporary
+            pre_image.read_into(view.numpy())
         else:
             values = self._decompress_pre_image(pre_image)
             if not isinstance(values, torch.Tensor):
