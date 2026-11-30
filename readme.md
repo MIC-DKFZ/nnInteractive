@@ -85,7 +85,7 @@ Both expose the same `nnInteractive` import namespace, so client code is identic
 
 ##### 1. Create a virtual environment
 
-nnInteractive supports Python 3.10+ and works with Conda, pip, or any other virtual environment. Here’s an example using Conda:
+nnInteractive supports Python 3.11+ and works with Conda, pip, or any other virtual environment. Here’s an example using Conda:
 
 ```
 conda create -n nnInteractive python=3.12

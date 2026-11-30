@@ -1,7 +1,7 @@
 [project]
 name = "nnInteractive"
 version = "2.7.1"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 description = "Inference code for nnInteractive"
 readme = "readme.md"
 license = { file = "LICENSE" }
@@ -46,7 +46,9 @@ dependencies = [
     "batchgenerators>=0.25.1",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.27",
-    "blosc2",  # used directly by the local engine (point.py, crop.py, inference_session, server)
+    # 4.15.0 is the first release whose bundled c-blosc2 (>=3.5.0) decompresses array slices with multiple threads.
+    # blosc2 has required Python 3.11+ since 4.4.1.
+    "blosc2>=4.15.0",  # used directly by the local engine (point.py, crop.py, inference_session, server)
     "huggingface_hub",  # model manifest discovery + checkpoint downloads (model_management)
     "numpy",
 ]

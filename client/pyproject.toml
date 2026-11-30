@@ -1,7 +1,7 @@
 [project]
 name = "nninteractive-client"
 version = "2.7.1"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 description = "Lightweight, torch-free remote client for nnInteractive (nnInteractiveRemoteInferenceSession)"
 readme = "readme.md"
 license = { file = "LICENSE" }
@@ -36,7 +36,7 @@ keywords = [
 dependencies = [
     "numpy",
     "httpx>=0.27",
-    "blosc2",  # array (de)serialization on the client/server wire
+    "blosc2>=4.15.0",  # array (de)serialization on the client/server wire; same lower bound as nnInteractive
 ]
 
 [project.urls]

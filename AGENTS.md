@@ -24,7 +24,7 @@ The repo builds two distributions sharing the `nnInteractive` namespace: `nninte
 For supervoxel work, install both layers: `cd nnInteractive/supervoxel/src/sam2 && pip install -e .`, then `cd ../.. && pip install -e .`.
 
 ## Coding Style & Naming Conventions
-Use Python 3.10+ for the main package and Python 3.9+ in `nnInteractive/supervoxel/`. Follow Black formatting with 4-space indentation and 120-character lines. Prefer typed, explicit public inference/session APIs. Use `snake_case` for modules, functions, and variables; `PascalCase` for classes; and `UPPER_SNAKE_CASE` for constants.
+Use Python 3.11+ for the main package and Python 3.9+ in `nnInteractive/supervoxel/`. Follow Black formatting with 4-space indentation and 120-character lines. Prefer typed, explicit public inference/session APIs. Use `snake_case` for modules, functions, and variables; `PascalCase` for classes; and `UPPER_SNAKE_CASE` for constants.
 
 ## Testing Guidelines
 `pytest tests/` runs the automated tests (CPU, no model download): so far the interaction-region tracking, which must be run after touching anything that writes `session.interactions` or reads interaction crops (every write must call `_record_interactions_region` first, see `nnInteractive/utils/interaction_regions.py`). Otherwise validate changes with the narrowest reproducible smoke path:
