@@ -31,8 +31,9 @@ codespell --skip='.git,*.pdf,*.svg'
 pre-commit run --all-files
 ```
 
-Tests: `pytest tests/` (CPU, no model download; also runs on CUDA when available). So far they cover the
-interaction-region tracking (`tests/test_interaction_regions.py`); run them after touching anything that writes
+Tests: `pytest tests/` (CPU, no model download; also runs on CUDA when available). They cover the
+interaction-region tracking (`tests/test_interaction_regions.py`) and the refinement bbox planning
+(`tests/test_bboxes.py`: reproducible, leaves the global numpy RNG alone). Run them after touching anything that writes
 `session.interactions` or reads interaction crops.
 
 ## Architecture

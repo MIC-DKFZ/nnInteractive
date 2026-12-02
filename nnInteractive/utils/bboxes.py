@@ -161,7 +161,17 @@ def generate_bounding_boxes(
     return bboxes
 
 
-def random_sampling_fallback(mask: torch.Tensor, bbox_size=(192, 192, 192), margin=(10, 10, 10), n_samples: int = 25):
+def random_sampling_fallback(
+    mask: torch.Tensor, bbox_size=(192, 192, 192), margin=(10, 10, 10), n_samples: int = 25, seed: int = 0
+):
+    """Cover the nonzero voxels of ``mask`` with boxes centered on randomly sampled nonzero voxels (best of
+    ``n_samples`` per box). Zeroes ``mask`` in place.
+
+    The samples come from a generator seeded with ``seed`` on every call, so the same mask always gives the same
+    boxes: refinement is reproducible, does not depend on earlier prompts, and leaves the global numpy RNG alone
+    (callers such as benchmarks draw their prompts from it).
+    """
+    rng = np.random.default_rng(seed)
     half_size = [bs // 2 for bs in bbox_size]
     # Adjust end offsets to ensure full bbox_size (handles odd sizes)
     end_offset = [bs - hs for bs, hs in zip(bbox_size, half_size)]  # e.g., 193 - 96 = 97
@@ -177,7 +187,7 @@ def random_sampling_fallback(mask: torch.Tensor, bbox_size=(192, 192, 192), marg
 
         # Find the center that covers the most uncovered voxels
         for i in range(n_samples):
-            idx = np.random.choice(len(indices))
+            idx = int(rng.integers(len(indices)))
             center = indices[idx]
             c_x, c_y, c_z = [int(i.item()) for i in center]
             x_start = max(0, c_x - half_size[0] + margin[0])
