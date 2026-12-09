@@ -1,12 +1,13 @@
 """InteractionStore: the interaction channels and everything that has to stay consistent with them.
 
-PROTOTYPE (investigation 2026-11-26). The session used to hold the array (``session.interactions``), the tracked
+PROTOTYPE, step 2 (investigation 2026-11-26). The session used to hold the array (``session.interactions``), the tracked
 nonzero regions (``_interaction_regions``), the dirty channels and the undo pre-images side by side, and every write
 site had to update them by hand in the right order. Here the array is private and can only be changed through the
 methods of this class. Each of them, before it writes:
 
 1. registers the region in the tracked regions (so network inputs, which copy only tracked regions, see the write);
-2. saves the undo pre-image of the region, unless a pre-image saved earlier in the same undo log already covers it.
+2. saves the undo pre-image of the region in the undo history (inference/undo.py), unless a pre-image saved earlier
+   in the same undo step already covers it.
 
 So neither can be forgotten. What stays with the caller is only *when* an expensive pre-image is taken:
 ``save_pre_image`` takes it ahead of the write (e.g. while the GPU is busy). That is an optimization now, not an
@@ -15,7 +16,7 @@ obligation: a write that nobody prepared simply saves its own pre-image.
 Bboxes are ``[[lb, ub], ...]`` per spatial axis, half-open, in image coordinates.
 """
 
-from typing import Callable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import blosc2
 import numpy as np
@@ -23,8 +24,10 @@ import torch
 from acvl_utils.cropping_and_padding.bounding_boxes import bounding_box_to_slice
 
 from nnInteractive.utils.crop import paste_tensor
-from nnInteractive.utils.interaction_regions import InteractionRegions, box_contains
-from nnInteractive.utils.staging import get_stager
+from nnInteractive.inference.undo import UndoHistory, UndoOwner, restore_pre_image
+from nnInteractive.utils.blosc2_settings import Blosc2Settings
+from nnInteractive.utils.interaction_regions import InteractionRegions
+from nnInteractive.utils.staging import copy_into_device, get_stager
 
 Box = List[List[int]]
 
@@ -40,66 +43,29 @@ def clip_bbox(bbox: Box, spatial_shape) -> Optional[Box]:
     return clipped
 
 
-def restore_pre_image(dst, slicer: tuple, pre_image) -> None:
-    """Write an undo pre-image back into ``dst[slicer]`` (``None`` means the region was all zeros). ``dst``: dense
-    tensor, numpy array or blosc2 array."""
-    if pre_image is None:
-        if isinstance(dst, torch.Tensor):
-            dst[slicer].zero_()
-        else:
-            dst[slicer] = 0
-        return
-    # pre-images are blosc2 arrays (session._compress_pre_image, InteractionStore._protect)
-    if isinstance(dst, np.ndarray):
-        # numpy target buffer: decompress straight into the region, no temporary
-        pre_image.read_into(dst[slicer])
-        return
-    if not isinstance(dst, torch.Tensor):
-        # blosc2 interactions
-        dst[slicer] = pre_image[:]
-        return
-    view = dst[slicer]
-    if view.device.type == "cpu":
-        # decompress straight into the region (contiguous or not), no temporary
-        pre_image.read_into(view.numpy())
-    else:
-        values = pre_image[:]
-        if not isinstance(values, torch.Tensor):
-            values = torch.from_numpy(values)
-        view.copy_(values)
-
-
-class InteractionStore:
+class InteractionStore(UndoOwner):
     def __init__(
         self,
         shape,
         backend: str,
-        *,
         device: torch.device,
-        copy_into_device: Callable[[torch.Tensor, torch.Tensor], None],
-        cparams: Callable[..., dict],
-        dparams: Callable[[], dict],
-        compress_pre_image: Callable,
-        undo_records: Callable[[], Optional[list]],
-        compression_nthreads: int,
+        undo: UndoHistory,
+        blosc2_settings: Blosc2Settings,
         max_crop_shape,
         skip_zero_regions: bool = True,
         validate_regions: bool = False,
     ):
-        """``backend``: "tensor" (dense CPU fp16) or "blosc2". ``undo_records``: returns the record list of the
-        active undo log, or None when nothing is being recorded. ``max_crop_shape``: largest crop a network input
-        reads (sizes the blosc2 read buffer)."""
+        """``backend``: "tensor" (dense CPU fp16) or "blosc2". ``device``: where reads go. ``max_crop_shape``: the
+        largest crop a network input reads (sizes the blosc2 read buffer)."""
         self.shape = tuple(int(i) for i in shape)
         self.spatial_shape = self.shape[1:]
         self.dense = backend == "tensor"
         self.device = device
         self.skip_zero_regions = skip_zero_regions
         self.validate_regions = validate_regions
-        self._copy_into_device = copy_into_device
-        self._cparams, self._dparams = cparams, dparams
-        self._compress_pre_image = compress_pre_image
-        self._undo_records = undo_records
-        self._compression_nthreads = compression_nthreads
+        self._undo = undo
+        self._blosc2 = blosc2_settings
+        undo.register(self)
         self._full = (slice(None),) * len(self.spatial_shape)
 
         self._array = self._new_array()
@@ -119,8 +85,8 @@ class InteractionStore:
             dtype=np.float16,
             chunks=(1, *[min(64, s) for s in self.spatial_shape]),
             blocks=(1, *[min(32, s) for s in self.spatial_shape]),
-            cparams=self._cparams(self._compression_nthreads),
-            dparams=self._dparams(),
+            cparams=self._blosc2.cparams(),
+            dparams=self._blosc2.dparams(),
         )
 
     def _blosc2_staging_available(self) -> bool:
@@ -162,52 +128,39 @@ class InteractionStore:
         bbox = slicer_to_bbox(spatial_slicer, self.spatial_shape)
         if may_add_nonzero:
             self._regions.add(channel, bbox)
-        records = self._undo_records()
-        if records is None:
+        if not self._undo.recording:
             return
         if any(ub <= lb for lb, ub in bbox):
             return  # nothing will be written
-        if self._pre_image_covers(records, channel, bbox):
+        if self._undo.covers(self, channel, bbox):
             return
-        spatial_slicer = tuple(spatial_slicer)
         key = (channel, *spatial_slicer)
         if clean:
             pre_image = None  # the region is all zeros; undo zeroes it
         elif current is not None:
-            pre_image = self._compress_pre_image(current)
+            pre_image = self._undo.compress(current)
         elif self.dense:
-            pre_image = self._compress_pre_image(self._array[key])
+            pre_image = self._undo.compress(self._array[key])
         else:
             # NDArray.slice builds the compressed copy chunk by chunk, no host temporary of the whole region
-            pre_image = self._array.slice(key, cparams=self._cparams(), dparams=self._dparams())
-        records.append(("interactions", channel, spatial_slicer, pre_image))
-
-    def _pre_image_covers(self, records: list, channel: int, bbox: Box) -> bool:
-        """True if a pre-image already in the undo log restores ``bbox`` of ``channel``. Records are restored in
-        reverse order, so the earliest pre-image of a voxel is the one that counts: later ones are redundant."""
-        for kind, ch, sl, _ in records:
-            if kind == "interactions_array":
-                return True
-            if kind == "interactions" and ch == channel and box_contains(slicer_to_bbox(sl, self.spatial_shape), bbox):
-                return True
-        return False
+            pre_image = self._array.slice(key, cparams=self._blosc2.cparams(), dparams=self._blosc2.dparams())
+        self._undo.add(self, channel, bbox, pre_image)
 
     def _protect_channels(self, channels, array_replaced: bool = False) -> None:
         """Pre-images of whole channels before an operation rewrites them without adding nonzero voxels (scale,
         clear). Channels that cannot be nonzero are skipped."""
-        records = self._undo_records()
-        if records is None:
+        if not self._undo.recording:
             return
         if not self.dense and array_replaced:
             # the array is about to be swapped out: keep it as it is (free; covers all channels)
-            records.append(("interactions_array", None, None, self._array))
+            self._undo.add(self, None, None, self._array)
             return
         channels = [c for c in channels if c in self._dirty_channels]
         if len(channels) == 0:
             return
         if not self.dense:
             # a copy of the compressed array is far cheaper than decompressing channels
-            records.append(("interactions_array", None, None, self._array.copy()))
+            self._undo.add(self, None, None, self._array.copy())
             return
         for c in channels:
             self._protect(c, self._full, may_add_nonzero=False)
@@ -219,28 +172,25 @@ class InteractionStore:
         if clipped is not None:
             self._protect(channel, bounding_box_to_slice(clipped))
 
-    def speculation_mark(self):
-        """State to hand to ``speculation_rollback`` when pre-images saved from now on are dropped from the undo log
-        because their write did not happen."""
+    # UndoOwner
+    def undo_mark(self):
         return set(self._dirty_channels)
 
-    def speculation_rollback(self, mark) -> None:
+    def undo_rollback(self, mark) -> None:
         self._dirty_channels = mark
 
     def undo_snapshot(self):
-        """What ``undo_finish`` needs; taken when an undo log starts."""
         return set(self._dirty_channels), self._regions.copy()
 
-    def undo_restore(self, record) -> None:
-        kind, channel, spatial_slicer, pre_image = record
-        if kind == "interactions_array":
-            self._array = pre_image
+    def undo_restore(self, channel, bbox, pre_image) -> None:
+        if bbox is None:
+            self._array = pre_image  # the whole array as it was
         else:
-            restore_pre_image(self._array, (channel, *spatial_slicer), pre_image)
+            restore_pre_image(self._array, (channel, *bounding_box_to_slice(bbox)), pre_image)
 
     def undo_finish(self, snapshot) -> None:
-        """After the records were restored. Supersets are safe: restored channels may be nonzero again, inside the
-        regions from the start of the undone interaction (which a clear in between may have dropped)."""
+        """Supersets are safe: restored channels may be nonzero again, inside the regions from the start of the
+        undone interaction (which a clear in between may have dropped)."""
         dirty_channels, regions = snapshot
         self._dirty_channels |= dirty_channels
         self._regions.update(regions)
@@ -453,7 +403,7 @@ class InteractionStore:
 
         def copy(src: torch.Tensor, out: torch.Tensor) -> None:
             if to_compute_device:
-                self._copy_into_device(src, out)
+                copy_into_device(src, out, self.device)
             else:
                 out.copy_(src)
 

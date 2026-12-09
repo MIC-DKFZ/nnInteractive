@@ -32,9 +32,12 @@ from nnInteractive.utils.inference_helpers import (
     parse_channel_pair,
     version_to_tuple,
 )
-from nnInteractive.inference.interaction_store import InteractionStore, restore_pre_image
+from nnInteractive.inference.interaction_store import InteractionStore
+from nnInteractive.inference.target_buffer import TargetBuffer
+from nnInteractive.inference.undo import UndoHistory
+from nnInteractive.utils.blosc2_settings import Blosc2Settings
 from nnInteractive.utils.rounding import round_to_nearest_odd
-from nnInteractive.utils.staging import get_stager
+from nnInteractive.utils.staging import copy_into_device, get_stager
 
 
 def interpolate(x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
@@ -92,6 +95,7 @@ class nnInteractiveInferenceSession:
         do_autozoom: bool = True,
         interactions_storage: str = "auto",
         enable_undo: bool = True,
+        undo_levels: int = 10,
     ):
         """
         Only intended to work with nnInteractiveTrainerV2 and its derivatives
@@ -110,6 +114,10 @@ class nnInteractiveInferenceSession:
         the RAM of those compressed regions. Set to ``False`` when you know you will
         never call ``undo()`` to skip that overhead entirely; ``undo()`` then always
         returns ``False`` and ``supports_undo`` reports ``False``.
+
+        ``undo_levels``: how many of the most recent interactions ``undo()`` can revert, newest first (default 10).
+        Older steps are forgotten. Each step holds the compressed pre-images of one interaction (measured: under
+        1 MB per step for single-object masks on a 779 Mvox CT).
 
         ``interactions_storage``: storage backend for the interaction tensor, one of
         ``"blosc2"``, ``"tensor"`` or ``"auto"`` (default).
@@ -189,20 +197,17 @@ class nnInteractiveInferenceSession:
         # array can only be changed through the store's methods, which keep the bookkeeping themselves.
         self._store: Optional[InteractionStore] = None
         self.preprocessed_image: torch.Tensor = None
-        self.target_buffer: Union[np.ndarray, torch.Tensor] = None
         # Bbox (in original-image coordinates) of the most recent target_buffer write.
         # Captured inside _paste_prediction_to_target_buffer so remote callers can
         # fetch just the touched region without diffing.
         self._last_paste_bbox: Optional[List[List[int]]] = None
 
-        # Single-level undo. When disabled (enable_undo=False) nothing is ever recorded, so undo()
-        # always returns False and none of the RAM/CPU cost is paid.
-        # _undo_log records the most recent interaction (started by _begin_undo_log at the top of every
-        # add_*_interaction): the scalar state before it plus the pre-image of every region it overwrote,
-        # in write order. undo() restores the pre-images in reverse. None means there is nothing to undo.
-        # See _begin_undo_log / _record_interactions_region / undo.
-        self.supports_undo: bool = enable_undo
-        self._undo_log: Optional[dict] = None
+        # Undo history (inference/undo.py): the last ``undo_levels`` interactions can be undone, newest first. With 0
+        # levels nothing is ever recorded, so undo() always returns False and none of the RAM/CPU cost is paid.
+        self._undo = UndoHistory(undo_levels if enable_undo else 0, compress=self._compress_pre_image)
+        # The user's target buffer. The session changes it only through this wrapper, which saves its undo pre-images
+        # itself; self.target_buffer returns the buffer.
+        self._target = TargetBuffer(self._undo)
 
         # this will be set when loading the model (initialize_from_trained_model_folder)
         self.pad_mode_data = self.preferred_scribble_thickness = self.point_interaction = None
@@ -214,9 +219,11 @@ class nnInteractiveInferenceSession:
         torch.set_num_threads(min(torch_n_threads, cpu_count()))
         self.torch_n_threads = torch_n_threads
         # Decompression threads of every blosc2 array the session reads (interactions, undo pre-images); see
-        # _blosc2_dparams.
-        self._blosc2_decompression_nthreads = (
-            min(torch_n_threads, cpu_count()) if _blosc2_slice_reads_use_threads() else 1
+        # utils/blosc2_settings.py.
+        self._blosc2 = Blosc2Settings(
+            compression_nthreads=min(torch_n_threads, cpu_count()),
+            # threads only where blosc2 decompresses slices faster with them (_blosc2_slice_reads_use_threads)
+            decompression_nthreads=min(torch_n_threads, cpu_count()) if _blosc2_slice_reads_use_threads() else 1,
         )
 
         self.original_image_shape = None
@@ -487,11 +494,7 @@ class nnInteractiveInferenceSession:
         Goes through the pinned staging buffer slab by slab (PinnedStager.copy_into), so the device never holds a
         temporary copy of the whole region -- for multi-GB regions such as the refinement cache that temporary
         would otherwise be the VRAM peak. Falls back to a plain copy where pinned staging is unavailable."""
-        stager = get_stager(self.device) if src.device.type == "cpu" else None
-        if stager is None:
-            dst.copy_(src.to(dst.device))
-            return
-        stager.copy_into(src, dst)
+        copy_into_device(src, dst, self.device)
 
     @property
     def interactions(self):
@@ -503,51 +506,35 @@ class nnInteractiveInferenceSession:
     def _interaction_regions(self):
         return None if self._store is None else self._store.regions
 
-    def _paste_prediction_to_target_buffer(
-        self, prediction: torch.Tensor, bbox: List[List[int]], record_undo: bool = True
-    ) -> None:
-        """Paste ``prediction`` into the target buffer at ``bbox`` (may extend past the buffer). ``record_undo``:
-        save the pre-image of the written region first. Only pass False when the caller has already recorded a
-        region covering this write."""
-        if record_undo and self.target_buffer is not None:
-            slicer = self._bbox_to_clipped_slicer(bbox, self.target_buffer.shape)
-            if slicer is not None:
-                self._record_target_region(slicer)
-        # The target buffer shares the image's coordinate space (no cropping), so the bbox is used directly.
-        if isinstance(self.target_buffer, torch.Tensor):
-            target_device = self.target_buffer.device
-        else:
-            target_device = torch.device("cpu")
-        if prediction.device != target_device:
-            # Narrow the 0/1 labels to uint8 on the source device before the transfer: the one-patch prediction is the
-            # int64 argmax. Moving those 57 MB into fresh pageable host memory costs ~30 ms of page faults per prompt
-            # on hosts without transparent huge pages (uint8: <1 ms). The paste casts to the buffer's dtype anyway.
-            # .to("cpu", dtype=torch.uint8) would not help: blocking copies convert on the destination.
-            prediction = prediction.to(torch.uint8)
-        paste_tensor(self.target_buffer, prediction.to(target_device), bbox)
+    @property
+    def target_buffer(self) -> Optional[Union[np.ndarray, torch.Tensor]]:
+        return self._target.buffer
+
+    @target_buffer.setter
+    def target_buffer(self, buffer) -> None:
+        self._target.set(buffer)
+
+    @property
+    def supports_undo(self) -> bool:
+        return self._undo.levels > 0
+
+    def _paste_prediction_to_target_buffer(self, prediction: torch.Tensor, bbox: List[List[int]]) -> None:
+        """Paste ``prediction`` into the target buffer at ``bbox`` (may extend past the buffer)."""
+        self._target.paste(prediction, bbox)
         self._last_paste_bbox = bbox
 
-    def _record_paste_pre_images_ahead(self, bbox: List[List[int]]) -> Optional[tuple]:
+    def _save_paste_pre_images_ahead(self, bbox: List[List[int]]):
         """Save the undo pre-images of a later paste of a prediction at ``bbox`` (prev_seg channel and target buffer)
-        ahead of time, while the GPU is busy. Returns what _drop_undo_records needs to remove them again if that paste
-        does not happen, or None if nothing was saved (then the pastes save their own)."""
-        if self._undo_log is None or self.device.type != "cuda":
+        ahead of time, while the GPU is busy. Returns the mark for self._undo.drop_since if that paste does not happen,
+        or None if nothing was saved (then the pastes save their own)."""
+        if not self._undo.recording or self.device.type != "cuda":
             return None
-        if isinstance(self.target_buffer, torch.Tensor) and self.target_buffer.device.type != "cpu":
+        if self._target.on_gpu:
             return None  # its pre-image would wait for the GPU
-        undo_state = (len(self._undo_log["records"]), self._store.speculation_mark())
+        mark = self._undo.mark()
         self._store.save_pre_image(self._get_prev_seg_channel(), bbox)
-        if self.target_buffer is not None:
-            slicer = self._bbox_to_clipped_slicer(bbox, self.target_buffer.shape)
-            if slicer is not None:
-                self._record_target_region(slicer)
-        return undo_state
-
-    def _drop_undo_records(self, undo_state: tuple) -> None:
-        """Remove the undo records saved since ``undo_state`` (see _record_paste_pre_images_ahead)."""
-        n_records, mark = undo_state
-        del self._undo_log["records"][n_records:]
-        self._store.speculation_rollback(mark)
+        self._target.save_pre_image(bbox)
+        return mark
 
     def _clipped_last_paste_bbox(self) -> Optional[List[List[int]]]:
         """Return ``_last_paste_bbox`` clipped to the target buffer's spatial bounds, or None.
@@ -845,7 +832,7 @@ class nnInteractiveInferenceSession:
         """
         if target_buffer.ndim != 3:
             raise ValueError(f"target_buffer must be 3D (shape [X, Y, Z]), got ndim={target_buffer.ndim}")
-        self.target_buffer = target_buffer
+        self._target.set(target_buffer)
 
     def set_do_autozoom(self, do_autozoom: bool):
         self.do_autozoom = do_autozoom
@@ -854,12 +841,13 @@ class nnInteractiveInferenceSession:
         self.interactions_future = None
         self.preprocess_future = None
 
-        self._undo_log = None
+        self._undo.clear()
+        if self._store is not None:
+            self._undo.unregister(self._store)
 
         del self.preprocessed_image
-        del self.target_buffer
         self.preprocessed_image = None
-        self.target_buffer = None
+        self._target.set(None)
         self._store = None
         self.current_interaction_intensity = 1.0
         empty_cache(self.device)
@@ -891,13 +879,9 @@ class nnInteractiveInferenceSession:
         self._store = InteractionStore(
             shape,
             self._interactions_storage_resolved,
-            device=self.device,
-            copy_into_device=self._copy_into_device,
-            cparams=self._blosc2_cparams,
-            dparams=self._blosc2_dparams,
-            compress_pre_image=self._compress_pre_image,
-            undo_records=lambda: None if self._undo_log is None else self._undo_log["records"],
-            compression_nthreads=min(self.torch_n_threads, os.cpu_count()),
+            self.device,
+            self._undo,
+            self._blosc2,
             # the largest network-input crop: the patch size scaled by the maximum autozoom factor
             max_crop_shape=[round(p * self.MAX_AUTOZOOM_FACTOR) for p in self.configuration_manager.patch_size],
             skip_zero_regions=self.SKIP_ZERO_INTERACTION_REGIONS,
@@ -963,95 +947,49 @@ class nnInteractiveInferenceSession:
         segmentation!
 
         _preserve_undo is an internal flag: add_initial_seg_interaction() resets interactions as part of
-        applying the new seg, but the undo log it just started (holding the pre-reset state) must survive so
-        that interaction remains undoable. Public callers must not set it.
+        applying the new seg, inside its own undo step, which then holds what the reset zeroed. Public callers must
+        not set it: for them a reset empties the undo history.
         """
         if not _preserve_undo:
-            self._undo_log = None
+            self._undo.clear()
         if self._store is not None:
-            # saves what it zeroes if an undo log is active (add_initial_seg_interaction)
             self._store.clear()
         self.current_interaction_intensity = 1.0
-
-        if self.target_buffer is not None:
-            if isinstance(self.target_buffer, np.ndarray):
-                self.target_buffer.fill(0)
-            elif isinstance(self.target_buffer, torch.Tensor):
-                self.target_buffer.zero_()
+        self._target.clear()
         self._last_paste_bbox = None
         empty_cache(self.device)
 
-    def _blosc2_cparams(self, nthreads: Optional[int] = None) -> dict:
-        """LZ4/NOFILTER compression params shared by the live interaction array
-        (_new_interactions_array) and the undo pre-images (_compress_pre_image).
-        Interactions compress better with NOFILTER, which is also faster than SHUFFLE."""
-        return {
-            "codec": blosc2.Codec.LZ4,
-            # Level 1, not 5: the interactions tensor is mostly zeros, so the
-            # compressed size is unchanged (0.4 MB either way on a 2.9 GB
-            # 8x694x512x512 fp16 tensor, measured) while compression drops
-            # 271 ms -> 80 ms.
-            "clevel": 1,
-            "filters": [blosc2.Filter.NOFILTER],
-            "nthreads": min(self.torch_n_threads, os.cpu_count()) if nthreads is None else nthreads,
-        }
-
-    def _blosc2_dparams(self) -> dict:
-        """Decompression params of the blosc2 interaction array and its undo pre-images.
-
-        ``torch_n_threads`` threads where blosc2 decompresses slices faster with threads
-        (_blosc2_slice_reads_use_threads), else 1. Given explicitly per array, so neither ``blosc2.set_nthreads()``
-        (e.g. from nnU-Net's data loading in the same process) nor ``OMP_NUM_THREADS`` changes it. Only
-        ``BLOSC_NTHREADS`` does: c-blosc2 applies it to every (de)compression context."""
-        return {"nthreads": self._blosc2_decompression_nthreads}
-
     # ------------------------------- undo --------------------------------- #
-    # Single-level undo via an undo log: every add_*_interaction starts a fresh log (_begin_undo_log), and
-    # each write to the interactions or the target buffer first saves the pre-image of the region it is
-    # about to overwrite. undo() restores those pre-images in reverse order, which reproduces the state
-    # before the interaction exactly. Compared with snapshotting the whole state after every prediction,
-    # the cost scales with the size of the change, not the image. Global operations (renormalization,
-    # initial seg) save whole channels, but only the ones that can be nonzero (_dirty_channels); a write into a
-    # channel that cannot be nonzero saves no copy at all.
-
-    def _begin_undo_log(self) -> None:
-        """Start the undo log of a new interaction, discarding the previous one. Called at the top of every
-        add_*_interaction, before any state is mutated. No-op when undo is disabled."""
-        if not self.supports_undo:
-            # Also drop a log left over from before undo was disabled, so it neither grows nor stays undoable.
-            self._undo_log = None
-            return
-        self._undo_log = {
-            "current_interaction_intensity": self.current_interaction_intensity,
-            # dirty channels and tracked regions: undo() can bring back interactions that were zeroed meanwhile
-            "interactions": self._store.undo_snapshot(),
-            "queued": (list(self.new_interaction_centers), list(self.new_interaction_zoom_out_factors)),
-            "records": [],
-        }
+    # See inference/undo.py. Every add_*_interaction is one undo step (_undoable_interaction). The interaction store
+    # and the target buffer save the pre-image of every region they overwrite in it; undo() restores them.
 
     @contextmanager
     def _undoable_interaction(self):
-        """Scope of one add_*_interaction (entered after its input validation): starts the interaction's undo log
-        and makes the interaction atomic. If it raises (e.g. an OOM during the prediction), everything it
-        already changed (including the prediction queue) is rolled back from its undo log and the previous
-        interaction's undo log and changed-region bbox are reinstated, so the failed call leaves the session as it
-        was. Without undo (enable_undo=False) nothing is recorded and a failed call is not rolled back."""
-        previous_log = self._undo_log
+        """Scope of one add_*_interaction (entered after its input validation): starts the interaction's undo step
+        and makes the interaction atomic. If it raises (e.g. an OOM during the prediction), everything it already
+        changed (including the prediction queue) is rolled back from its undo step, and the undo history and the
+        changed-region bbox are as before, so the failed call leaves the session as it was. Without undo (0 levels)
+        nothing is recorded and a failed call is not rolled back."""
         last_paste_bbox = self._last_paste_bbox
-        self._begin_undo_log()
+        step = self._undo.begin()
+        if step is not None:
+            step.state = {
+                "current_interaction_intensity": self.current_interaction_intensity,
+                "queued": (list(self.new_interaction_centers), list(self.new_interaction_zoom_out_factors)),
+            }
         try:
             yield
         except BaseException:
-            if self._undo_log is not None:
+            if step is not None:
                 try:
                     self.undo()
                 except BaseException:
                     # The rollback failed as well: the state is inconsistent, so there is nothing safe to undo.
-                    self._undo_log = None
+                    self._undo.clear()
                     raise
-                self._undo_log = previous_log
                 self._last_paste_bbox = last_paste_bbox
             raise
+        self._undo.commit()
 
     def _compress_pre_image(self, region):
         """Compressed copy (blosc2, in RAM) of an array region (numpy array or torch view) for the undo log. A CPU
@@ -1063,34 +1001,14 @@ class nnInteractiveInferenceSession:
             region = region.cpu().numpy()
         # Decompression threads only with blosc2 interactions. With the dense backend, undo alternates these
         # decompressions with torch copies, and threads made undo ~1 ms slower there (measured) instead of faster.
-        dparams = self._blosc2_dparams() if self._interactions_storage_resolved == "blosc2" else {"nthreads": 1}
-        return blosc2.asarray(np.asarray(region), cparams=self._blosc2_cparams(), dparams=dparams)
-
-    @staticmethod
-    def _decompress_pre_image(data):
-        return data[:]
+        dparams = self._blosc2.dparams() if self._interactions_storage_resolved == "blosc2" else {"nthreads": 1}
+        return blosc2.asarray(np.asarray(region), cparams=self._blosc2.cparams(), dparams=dparams)
 
     @staticmethod
     def _bbox_to_clipped_slicer(bbox: List[List[int]], spatial_shape) -> Optional[tuple]:
         """Slicer of ``bbox`` clipped to ``spatial_shape`` (the region paste_tensor writes), or None."""
         clipped = nnInteractiveInferenceSession._clip_bbox_to_shape(bbox, spatial_shape)
         return None if clipped is None else bounding_box_to_slice(clipped)
-
-    def _record_target_region(self, spatial_slicer: tuple) -> None:
-        """Save the pre-image of ``target_buffer[spatial_slicer]`` before it is written."""
-        if self._undo_log is None or self.target_buffer is None:
-            return
-        spatial_slicer = tuple(spatial_slicer)
-        region = self.target_buffer[spatial_slicer]
-        if 0 in region.shape:
-            return  # nothing will be written
-        self._undo_log["records"].append(("target", None, spatial_slicer, self._compress_pre_image(region)))
-
-    def _restore_undo_record(self, record) -> None:
-        if record[0] == "target":
-            restore_pre_image(self.target_buffer, record[2], record[3])
-        else:
-            self._store.undo_restore(record)
 
     @staticmethod
     def _slicer_to_bbox(spatial_slicer: tuple, spatial_shape) -> List[List[int]]:
@@ -1119,38 +1037,25 @@ class nnInteractiveInferenceSession:
     def undo(self) -> bool:
         """Revert the most recent interaction, restoring the session to its prior state.
 
-        Single level: only the last interaction can be undone. Returns True if something was undone,
-        False if there was nothing to undo. After undo, the (now current) state becomes undoable again
-        only once a new interaction is added. Always returns False when the session was created with
-        enable_undo=False (nothing is recorded in that case).
+        Call it repeatedly to go further back, up to ``undo_levels`` interactions (see __init__). Returns True if
+        something was undone, False if there was nothing (left) to undo. Always returns False when the session was
+        created with enable_undo=False (nothing is recorded in that case).
         """
-        # When undo is disabled, no log is ever started, so this check also covers that case.
-        if self._undo_log is None:
+        step = self._undo.pop()
+        if step is None:
             return False
-        log = self._undo_log
-        self._undo_log = None
-        records = log["records"]
 
         # Remote callers fetch just the changed region via _last_paste_bbox: diff the target buffer before
         # and after the restore, over the hull of the restored target regions (nothing else changes).
         target_hull = None
         if self.target_buffer is not None:
-            spatial_shape = self.target_buffer.shape
-            target_hull = self._union_bboxes(
-                *(self._slicer_to_bbox(r[2], spatial_shape) for r in records if r[0] == "target")
-            )
+            target_hull = self._union_bboxes(*step.bboxes(self._target))
         if target_hull is not None:
             hull_slicer = bounding_box_to_slice(target_hull)
             before = self.target_buffer[hull_slicer]
             before = before.clone() if isinstance(before, torch.Tensor) else before.copy()
 
-        # A whole-array record restores every interaction channel, so the interaction records written after
-        # the earliest one would only be overwritten again: skip them.
-        first_array = next((i for i, r in enumerate(records) if r[0] == "interactions_array"), len(records))
-        for i in reversed(range(len(records))):
-            if i > first_array and records[i][0] != "target":
-                continue
-            self._restore_undo_record(records[i])
+        step.restore()
 
         diff_bbox = None
         if target_hull is not None:
@@ -1159,13 +1064,12 @@ class nnInteractiveInferenceSession:
             if local_diff is not None:
                 diff_bbox = self._offset_bboxes([local_diff], target_hull)[0]
 
-        self.current_interaction_intensity = log["current_interaction_intensity"]
-        self._store.undo_finish(log["interactions"])
+        self.current_interaction_intensity = step.state["current_interaction_intensity"]
         # Predictions still pending before the undone interaction stay pending (their prompts are still there).
-        centers, zoom_out_factors = log["queued"]
+        centers, zoom_out_factors = step.state["queued"]
         self.new_interaction_centers, self.new_interaction_zoom_out_factors = list(centers), list(zoom_out_factors)
         self._last_paste_bbox = diff_bbox
-        del log, records
+        del step
         empty_cache(self.device)
         return True
 
@@ -1406,19 +1310,12 @@ class nnInteractiveInferenceSession:
 
         self._finish_preprocessing_and_initialize_interactions()
         with self._undoable_interaction():
-            # This whole initial-seg op is one undoable step. It zeroes every interaction channel (the store saves
-            # what it zeroes) and overwrites the entire target buffer, whose pre-image is saved whole.
-            if self.target_buffer is not None:
-                self._record_target_region((slice(None),) * self.target_buffer.ndim)
+            # This whole initial-seg op is one undoable step. It zeroes every interaction channel and overwrites the
+            # entire target buffer; the store and the target buffer save what they overwrite.
             self.reset_interactions(_preserve_undo=True)
-
-            if isinstance(self.target_buffer, np.ndarray):
-                self.target_buffer[:] = initial_seg
+            self._target.overwrite(initial_seg)
 
             initial_seg = torch.from_numpy(initial_seg)
-
-            if isinstance(self.target_buffer, torch.Tensor):
-                self.target_buffer[:] = initial_seg
 
             # initial seg already matches the image's coordinate space (no cropping)
             # initial seg is written into initial seg buffer
@@ -1577,7 +1474,7 @@ class nnInteractiveInferenceSession:
             del input_for_predict
             # Without AutoZoom this prediction is pasted at scaled_bbox: save the undo pre-images of that paste now,
             # while the GPU runs the forward pass (the border check below waits for it). Dropped if AutoZoom kicks in.
-            paste_undo = self._record_paste_pre_images_ahead(scaled_bbox) if zoom_out_factor == 1 else None
+            paste_undo = self._save_paste_pre_images_ahead(scaled_bbox) if zoom_out_factor == 1 else None
 
             # detect changes at border. If there are, we enter autozoom
             has_change = self._detect_change_at_border(pred, previous_prediction)
@@ -1622,12 +1519,12 @@ class nnInteractiveInferenceSession:
             if zoom_out_factor == 1:
                 # simply place pred in the prev_seg channel and target buffer
                 self._store.paste(prev_seg_channel, pred.half(), scaled_bbox)
-                self._paste_prediction_to_target_buffer(pred, scaled_bbox, record_undo=paste_undo is None)
+                self._paste_prediction_to_target_buffer(pred, scaled_bbox)
                 print("No refinement necessary")
             else:
                 # do refinement
                 if paste_undo is not None:
-                    self._drop_undo_records(paste_undo)
+                    self._undo.drop_since(paste_undo)
 
                 if not all([i == j for i, j in zip(pred.shape, scaled_patch_size)]):
                     pred = (
@@ -1803,7 +1700,7 @@ class nnInteractiveInferenceSession:
         # the copy into a true DMA without allocating per patch.
 
         # Undo: one pre-image of the (in-image part of the) hull for the prev_seg channel and one for the target
-        # buffer cover all the overlapping commit pastes below, which therefore skip their own (record_undo=False).
+        # buffer cover all the overlapping commit pastes below, which therefore take none of their own.
         # The loop writes only into the cache, so the pre-images are the same wherever they are taken before the
         # commit, and they cost CPU time only: take them while the GPU is busy. With the cache on the compute device
         # nothing in the loop waits for the GPU, so the patches are still running after the loop and the pre-images
@@ -1812,13 +1709,14 @@ class nnInteractiveInferenceSession:
         undo_steps = []
         if self._clip_bbox_to_shape(cache_bbox, spatial_shape) is not None:
             undo_steps.append(lambda: self._store.save_pre_image(prev_seg_channel, cache_bbox))
-        if self.target_buffer is not None:
-            target_hull_slicer = self._bbox_to_clipped_slicer(cache_bbox, self.target_buffer.shape)
-            if target_hull_slicer is not None:
-                undo_steps.append(lambda: self._record_target_region(target_hull_slicer))
-        # A target buffer on the GPU would make its pre-image wait for the GPU (as in _record_paste_pre_images_ahead):
+        if (
+            self.target_buffer is not None
+            and self._clip_bbox_to_shape(cache_bbox, self.target_buffer.shape) is not None
+        ):
+            undo_steps.append(lambda: self._target.save_pre_image(cache_bbox))
+        # A target buffer on the GPU would make its pre-image wait for the GPU (as in _save_paste_pre_images_ahead):
         # then take all of them after the loop, as with the cache on the compute device.
-        target_on_gpu = isinstance(self.target_buffer, torch.Tensor) and self.target_buffer.device.type != "cpu"
+        target_on_gpu = self._target.on_gpu
         undo_in_loop = cache_interactions.device.type == "cpu" and self.device.type == "cuda" and not target_on_gpu
 
         for refinement_bbox in bboxes_ordered:
@@ -1872,7 +1770,7 @@ class nnInteractiveInferenceSession:
             local_slicer = bounding_box_to_slice(local_bbox)
             refined_patch = final_prev_seg[local_slicer]
             self._store.paste(prev_seg_channel, refined_patch, refinement_bbox)
-            self._paste_prediction_to_target_buffer(refined_patch, refinement_bbox, record_undo=False)
+            self._paste_prediction_to_target_buffer(refined_patch, refinement_bbox)
 
         # Report the full refined ROI (union hull of all bboxes) as the changed region so remote clients copy
         # every potentially-updated voxel in one shot; the per-bbox pastes above each left _last_paste_bbox at

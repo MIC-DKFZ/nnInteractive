@@ -157,3 +157,16 @@ def get_stager(device: torch.device) -> PinnedStager | None:
         if key not in _STAGERS:
             _STAGERS[key] = PinnedStager(torch.device(key))
         return _STAGERS[key]
+
+
+def copy_into_device(src: torch.Tensor, dst: torch.Tensor, device: torch.device) -> None:
+    """Write CPU tensor ``src`` into ``dst``, a (possibly strided) region of a tensor on ``device``.
+
+    Goes through the pinned staging buffer slab by slab (PinnedStager.copy_into), so the device never holds a
+    temporary copy of the whole region -- for multi-GB regions such as the refinement cache that temporary would
+    otherwise be the VRAM peak. Falls back to a plain copy where pinned staging is unavailable."""
+    stager = get_stager(device) if src.device.type == "cpu" else None
+    if stager is None:
+        dst.copy_(src.to(dst.device))
+        return
+    stager.copy_into(src, dst)

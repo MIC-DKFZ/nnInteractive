@@ -150,13 +150,14 @@ def make_image():
     return img.astype(np.int16)[None]
 
 
-def make_session(storage, skip, device, enable_undo=True):
+def make_session(storage, skip, device, enable_undo=True, undo_levels=10):
     s = nnInteractiveInferenceSession(
         device=torch.device(device),
         use_torch_compile=False,
         torch_n_threads=4,
         interactions_storage=storage,
         enable_undo=enable_undo,
+        undo_levels=undo_levels,
     )
     s.initialize_from_loaded_artifacts(
         {
@@ -376,10 +377,42 @@ def test_session_changes_interactions_only_through_the_store():
     private = [
         (n.lineno, n.attr)
         for n in ast.walk(tree)
-        if isinstance(n, ast.Attribute) and getattr(n.value, "attr", None) == "_store" and n.attr.startswith("_")
+        if isinstance(n, ast.Attribute)
+        and getattr(n.value, "attr", None) in ("_store", "_target", "_undo")
+        and n.attr.startswith("_")
     ]
     assert not raw, f"session uses the raw interactions array at lines {raw}"
-    assert not private, f"session uses private store state: {private}"
+    assert not private, f"session uses private state of the store, target buffer or undo history: {private}"
+
+
+def test_session_changes_the_target_buffer_only_through_the_wrapper():
+    """No item assignment and no in-place method on self.target_buffer / self._target.buffer in the session."""
+    tree = ast.parse(Path(inspect.getsourcefile(session_module)).read_text())
+
+    def is_buffer(n):
+        return isinstance(n, ast.Attribute) and (
+            (n.attr == "target_buffer" and getattr(n.value, "id", None) == "self")
+            or (n.attr == "buffer" and getattr(n.value, "attr", None) == "_target")
+        )
+
+    writes = [
+        n.lineno
+        for n in ast.walk(tree)
+        if (isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and is_buffer(n.value))
+        or (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr.endswith("_")
+            and is_buffer(n.func.value)
+        )
+        or (
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "fill"
+            and is_buffer(n.func.value)
+        )
+    ]
+    assert not writes, f"session writes the target buffer directly at lines {writes}"
 
 
 def test_regions_are_created_and_cleared_only_where_channels_are_zeroed():
@@ -405,3 +438,110 @@ def test_mask_nonzero_bbox_is_exact_for_every_dtype():
         if dtype in ("int16", "int32") and shape[1] > 1 and rng.random() < 0.3:
             mask[0, 0, 0], mask[0, 1, 0] = 2, -2  # cancels in a float sum over x-slice 0
         assert nnInteractiveInferenceSession._mask_nonzero_bbox(torch.from_numpy(mask)) == _nonzero_bbox(mask)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# 5. Undo: every level gives back the exact earlier state
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def _state(s):
+    x = interactions_numpy(s)
+    t = s.target_buffer
+    return x.copy(), (t.cpu().numpy() if isinstance(t, torch.Tensor) else t).copy(), s.current_interaction_intensity
+
+
+def _assert_same_state(s, expected, what):
+    got = _state(s)
+    assert np.array_equal(got[1], expected[1]), f"target buffer differs: {what}"
+    assert np.array_equal(got[0], expected[0]), f"interactions differ: {what}"
+    assert got[2] == expected[2], f"interaction intensity differs: {what}"
+    assert_regions_cover_nonzero(s)
+
+
+def _new_session(storage, device, **kw):
+    s = make_session(storage, True, device, **kw)
+    s.set_image(make_image())
+    s.set_target_buffer(np.zeros(SHAPE, dtype=np.uint8))
+    return s
+
+
+def _blocks():
+    """The script as blocks of consecutive interactions (a reset or a new image empties the undo history)."""
+    blocks, current = [], []
+    for k, (name, action) in enumerate(script()):
+        if name.startswith("undo"):
+            continue
+        if name in ("reset", "new image"):
+            blocks.append(current)
+            current = []
+        current.append((k, name, action))
+    blocks.append(current)
+    return blocks
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("storage", ["tensor", "blosc2"])
+def test_undo_restores_the_state_before_the_interaction(device, storage):
+    """add -> undo gives back the state before, twice in a row, for every interaction of the script."""
+    s = _new_session(storage, device)
+    for block in _blocks():
+        for k, name, action in block:
+            if name in ("renormalization", "reset", "new image"):
+                action(s)
+                continue
+            for _ in range(2):
+                before = _state(s)
+                np.random.seed(k)
+                action(s)
+                assert s.undo()
+                _assert_same_state(s, before, f"undo of '{name}'")
+            np.random.seed(k)
+            action(s)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("storage", ["tensor", "blosc2"])
+def test_undo_goes_back_through_every_level(device, storage):
+    """All interactions of a block, then as many undos: each must give back the state before its interaction (blocks
+    include AutoZoom + refinement, renormalization and two initial segs, which replace or rewrite whole channels)."""
+    s = _new_session(storage, device)
+    for block in _blocks():
+        history = []
+        for k, name, action in block:
+            if name in ("renormalization", "reset", "new image"):
+                action(s)
+                continue
+            history.append((name, _state(s)))
+            np.random.seed(k)
+            action(s)
+        assert 1 < len(history) <= 10 or block is _blocks()[-1] or len(history) == 1
+        for name, before in reversed(history):
+            assert s.undo()
+            _assert_same_state(s, before, f"undo back to before '{name}'")
+        assert not s.undo()
+
+
+@pytest.mark.parametrize("storage", ["tensor", "blosc2"])
+def test_undo_levels_limit_and_failed_interaction(storage):
+    s = _new_session(storage, "cpu", undo_levels=2)
+    clicks = [(100, 85, 70), (140, 95, 75), (170, 140, 110), (30, 150, 120)]
+    states = []
+    for c in clicks[:3]:
+        states.append(_state(s))
+        np.random.seed(0)
+        s.add_point_interaction(c, True)
+    after_three = _state(s)
+    # a failing interaction is rolled back and costs no undo level
+    original = s._predict
+    s._predict = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError, match="boom"):
+        s.add_point_interaction(clicks[3], True)
+    s._predict = original
+    _assert_same_state(s, after_three, "after a failed interaction")
+    assert s.undo()
+    _assert_same_state(s, states[2], "first undo")
+    assert s.undo()
+    _assert_same_state(s, states[1], "second undo")
+    assert not s.undo()  # only 2 levels are kept
+    assert make_session(storage, True, "cpu", enable_undo=False).supports_undo is False
