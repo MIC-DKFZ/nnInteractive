@@ -86,12 +86,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--no-undo",
         action="store_true",
-        help="Disable single-level undo for all sessions server-wide (default: enabled). Undo "
-        "saves a compressed copy of every region an interaction overwrites (interaction channels and "
-        "target buffer) just before it is written, costing a few ms per prediction and the RAM of those "
-        "compressed regions until the next interaction. Pass this to skip that overhead when clients "
-        "never undo; the /undo endpoint then always reports nothing to undo. Undo is a server-startup "
+        help="Disable undo for all sessions server-wide (default: enabled). Undo saves a compressed "
+        "copy of every region an interaction overwrites (interaction channels and target buffer) just "
+        "before it is written, costing a few ms per prediction and the RAM of those compressed regions "
+        "for the last --undo-levels interactions. Pass this to skip that overhead when clients never "
+        "undo; the /undo endpoint then always reports nothing to undo. Undo is a server-startup "
         "decision — there is no per-client toggle.",
+    )
+    p.add_argument(
+        "--undo-levels",
+        type=int,
+        default=10,
+        help="How many of a session's most recent interactions /undo can revert, newest first "
+        "(default: 10). Each level holds the compressed pre-images of one interaction (measured: "
+        "under 1 MB per level for single-object masks on a 779 Mvox CT). Ignored with --no-undo.",
     )
     p.add_argument(
         "--max-sessions",
@@ -331,6 +339,7 @@ def main(argv=None) -> int:
         verbose=args.verbose,
         api_key=api_key,
         enable_undo=not args.no_undo,
+        undo_levels=args.undo_levels,
         gpu_executor=gpu_executor,
     )
     uvicorn.run(app, host=args.host, port=args.port, log_level=args.log_level)

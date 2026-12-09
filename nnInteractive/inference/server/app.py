@@ -184,6 +184,7 @@ class SessionRegistry:
         interactions_storage: str,
         verbose: bool,
         enable_undo: bool,
+        undo_levels: int = 10,
     ) -> None:
         self._artifacts = artifacts
         self._max_sessions = int(max_sessions)
@@ -195,9 +196,11 @@ class SessionRegistry:
         self._use_torch_compile = use_torch_compile
         self._interactions_storage = interactions_storage
         self._verbose = verbose
-        # Server-wide undo policy, decided once at startup (--no-undo). Every session is created
-        # with this value; clients have no say. When False, no session records undo pre-images.
+        # Server-wide undo policy, decided once at startup (--no-undo, --undo-levels). Every session
+        # is created with these values; clients have no say. When False, no session records undo
+        # pre-images.
         self._enable_undo = bool(enable_undo)
+        self._undo_levels = int(undo_levels)
         self._entries: dict[str, SessionEntry] = {}
         self._mu = threading.Lock()
 
@@ -227,6 +230,7 @@ class SessionRegistry:
                 do_autozoom=self._do_autozoom,
                 interactions_storage=self._interactions_storage,
                 enable_undo=self._enable_undo,
+                undo_levels=self._undo_levels,
             )
             session.initialize_from_loaded_artifacts(self._artifacts)
             entry = SessionEntry(session)
@@ -356,6 +360,7 @@ def make_app(
     api_key: Optional[str] = None,
     sweep_interval_seconds: float = 15.0,
     enable_undo: bool = True,
+    undo_levels: int = 10,
     gpu_executor: Optional[ThreadPoolExecutor] = None,
 ) -> FastAPI:
     """Build the server app.
@@ -376,6 +381,7 @@ def make_app(
         interactions_storage=interactions_storage,
         verbose=verbose,
         enable_undo=enable_undo,
+        undo_levels=undo_levels,
     )
     if gpu_executor is None:
         gpu_executor = make_gpu_executor(device)
@@ -435,6 +441,7 @@ def make_app(
         do_autozoom=do_autozoom,
         interactions_storage=interactions_storage,
         enable_undo=enable_undo,
+        undo_levels=undo_levels,
     )
     _capability_session.initialize_from_loaded_artifacts(artifacts)
     _capability_snapshot = _build_capability_snapshot(_capability_session)
@@ -832,6 +839,8 @@ def _build_capability_snapshot(session: nnInteractiveInferenceSession) -> dict:
         "do_autozoom": bool(session.do_autozoom),
         "inference_session_version": session.INFERENCE_SESSION_VERSION,
         "license": session.license,
-        # Reflects the server-wide undo policy (--no-undo): whether undo is available on this server.
+        # Reflects the server-wide undo policy (--no-undo, --undo-levels): whether undo is available on this
+        # server, and how many interactions /undo can revert.
         "supports_undo": bool(session.supports_undo),
+        "undo_levels": int(session.undo_levels),
     }

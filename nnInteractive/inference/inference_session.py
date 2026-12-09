@@ -107,11 +107,11 @@ class nnInteractiveInferenceSession:
         process is long-lived so the one-time compile cost is paid only once and
         amortized across the whole session lifetime.
 
-        ``enable_undo``: keep single-level undo of the last interaction available
-        (default ``True``; see ``undo()``). Undo works by saving a compressed copy of
-        every region the interaction overwrites (interaction channels and target
-        buffer) just before it is written, which costs a few ms per prediction and
-        the RAM of those compressed regions. Set to ``False`` when you know you will
+        ``enable_undo``: keep undo of the most recent interactions available
+        (default ``True``; see ``undo()`` and ``undo_levels``). Undo works by saving a
+        compressed copy of every region an interaction overwrites (interaction channels
+        and target buffer) just before it is written, which costs a few ms per prediction
+        and the RAM of those compressed regions. Set to ``False`` when you know you will
         never call ``undo()`` to skip that overhead entirely; ``undo()`` then always
         returns ``False`` and ``supports_undo`` reports ``False``.
 
@@ -517,6 +517,11 @@ class nnInteractiveInferenceSession:
     @property
     def supports_undo(self) -> bool:
         return self._undo.levels > 0
+
+    @property
+    def undo_levels(self) -> int:
+        """How many of the most recent interactions ``undo()`` can revert (0 when undo is disabled)."""
+        return self._undo.levels
 
     def _paste_prediction_to_target_buffer(self, prediction: torch.Tensor, bbox: List[List[int]]) -> None:
         """Paste ``prediction`` into the target buffer at ``bbox`` (may extend past the buffer)."""
