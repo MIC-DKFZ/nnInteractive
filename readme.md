@@ -425,6 +425,15 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 <details>
 <summary>Click to expand the full version history</summary>
 
+### 2.8.0 - unreleased
+
+- **Multi-level undo**: `undo()` reverts the last 10 interactions, one per call. Set the number with `undo_levels` when creating the session. The server takes `--undo-levels` and reports it in `/capabilities`, and the remote client exposes it as `undo_levels`. Each level stores only the compressed regions its interaction overwrote (under 1 MB per level for single-object masks on a 1727×670×673 CT).
+- The interaction channels now live in an `InteractionStore` that registers every write and saves its undo pre-image itself, so no code path can skip either. Outputs are unchanged.
+- blosc2 prompt storage: renormalization and the prev_seg bounding-box scan only touch chunks that can hold nonzero values (a 986×512×512 liver CT session with 44 prompts: 55 → 13 s). Crops and undo restores decompress straight into their destination, and CPU sessions no longer allocate a decompression buffer.
+- Refinement patches for large structures are placed reproducibly: the random fallback uses its own seeded generator, so the same prompts give the same result in every run, and the global numpy RNG is left alone.
+- Remote client: the image upload compresses with ZSTD level 1 and also tries SHUFFLE+BYTEDELTA (KiTS float32, 739 MB: 356 → 152 ms at 8 threads, 196 → 189 MB).
+- Requires Python 3.11+ and blosc2 >= 4.15.0 (with blosc2 < 3.7.0, predictions with the blosc2 prompt storage failed).
+
 ### 2.7.1 - 2026-11-23
 
 - **Faster AutoZoom**: the session tracks, per interaction channel, a few bounding boxes that cover every voxel that can be nonzero. Crops sent to the GPU copy only those parts and zero-fill the rest on the GPU. Prompts that trigger AutoZoom on large images are 1.1–1.5× faster (RTX 4090, 1727×670×673 CT: a box zooming out 4× 2.1 → 1.4 s), with identical outputs and unchanged VRAM.
