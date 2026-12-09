@@ -1,9 +1,6 @@
 """InteractionStore: the interaction channels and everything that has to stay consistent with them.
 
-PROTOTYPE, step 2 (investigation 2026-11-26). The session used to hold the array (``session.interactions``), the tracked
-nonzero regions (``_interaction_regions``), the dirty channels and the undo pre-images side by side, and every write
-site had to update them by hand in the right order. Here the array is private and can only be changed through the
-methods of this class. Each of them, before it writes:
+The array is private and can only be changed through the methods of this class. Each of them, before it writes:
 
 1. registers the region in the tracked regions (so network inputs, which copy only tracked regions, see the write);
 2. saves the undo pre-image of the region in the undo history (inference/undo.py), unless a pre-image saved earlier

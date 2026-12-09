@@ -1,17 +1,18 @@
 """Tests for skipping all-zero interaction regions (nnInteractive/utils/interaction_regions.py).
 
 Network inputs copy only the parts of a crop that ``session._interaction_regions`` marks as possibly nonzero. If a
-write to ``session.interactions`` does not register its region first (``_record_interactions_region``), the network
-silently sees zeros there. These tests guard against that:
+write to the interactions did not register its region first, the network would silently see zeros there.
+``InteractionStore`` (inference/interaction_store.py) owns the array and registers every write itself. These tests
+guard the invariant and undo:
 
 1. unit tests of InteractionRegions (merging, cap, lookups);
 2. end-to-end: the same scripted session (every interaction type, AutoZoom + refinement, undo, reset, initial seg,
    renormalization) runs twice, with region skipping and with whole-crop copies. Target buffer and interactions must
    be bit-identical after every step, every read validates that the skipped voxels are zero
    (VALIDATE_INTERACTION_REGIONS), and after every step the regions must cover every nonzero voxel;
-3. a planted unregistered write must be caught by the validation;
-4. a tripwire over the session source: every method that touches ``self.interactions`` and every call that skips
-   recording (``record_undo=False``-style) must be in a reviewed list, so new write paths get a deliberate look.
+3. a planted write that bypasses the store must be caught by the validation;
+4. a tripwire over the session source: the session never touches the raw array or private store state;
+5. undo through several levels restores the true earlier states.
 
 Runs on CPU with a small stand-in network (no model download); also on CUDA if available. Run with
 ``pytest tests/test_interaction_regions.py``.
@@ -329,7 +330,7 @@ def test_restricted_mask_writes_equal_whole_mask_writes(storage, kind):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# 3. A write that bypasses _record_interactions_region is caught
+# 3. A write that bypasses InteractionStore is caught
 # ----------------------------------------------------------------------------------------------------------------------
 
 
@@ -337,10 +338,10 @@ def test_restricted_mask_writes_equal_whole_mask_writes(storage, kind):
 @pytest.mark.parametrize(
     "planted, path",
     [
-        # inside the one-patch crop of the click: caught by _interactions_region_into
+        # inside the one-patch crop of the click: caught by InteractionStore.read_into
         ((100, 85, 70), "one-patch read"),
         # outside the one-patch crop (x 52-148) but inside the first AutoZoom crop (x 28-172): caught by
-        # _interactions_region_is_zero in _build_network_input's zoomed branch
+        # InteractionStore.is_zero in _build_network_input's zoomed branch
         ((160, 85, 70), "AutoZoom read"),
     ],
 )
@@ -348,7 +349,7 @@ def test_unregistered_write_is_caught_by_validation(device, planted, path):
     s = make_session("tensor", True, device)
     s.set_image(make_image())
     s.set_target_buffer(np.zeros(SHAPE, dtype=np.uint8))
-    # BUG on purpose: a scribble voxel written without _record_interactions_region. The click below writes only the
+    # BUG on purpose: a scribble voxel written past the store (no region registered). The click below writes only the
     # point channels, so nothing registers this voxel afterwards.
     s._finish_preprocessing_and_initialize_interactions()
     s.interactions[(5, *planted)] = 1

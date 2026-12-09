@@ -3,19 +3,18 @@
 The interaction channels are mostly zeros: a point is a small sphere, a 2D box a thin slab, prev_seg covers one
 object. Yet every network input used to copy the whole crop of every channel from host RAM to the GPU, 7 fp16
 channels = 14 of the 18 bytes per voxel moved for an AutoZoom step. ``InteractionRegions`` keeps, per channel, a
-short list of boxes that together cover every voxel that can be nonzero. ``_interactions_region_into`` (in the
-inference session) then copies only the parts of a crop that lie inside these boxes and zero-fills the rest on the
-destination device.
+short list of boxes that together cover every voxel that can be nonzero. ``InteractionStore.read_into``
+(inference/interaction_store.py) then copies only the parts of a crop that lie inside these boxes and zero-fills the
+rest on the destination device.
 
 THE INVARIANT the network input depends on:
 
     Every nonzero voxel of channel c lies inside at least one box of channel c.
 
 The boxes are a cover, not the exact support: they may contain zeros and may overlap. Breaking the invariant does not
-raise anything by itself; the network just silently sees zeros where there are interactions. The session upholds it
-by adding the region of every write to the interaction tensor *before* the write, in
-``nnInteractiveInferenceSession._record_interactions_region``, which every write must call anyway for undo (see the
-comments there). Clearing is only allowed where the channels are zeroed (reset, new image).
+raise anything by itself; the network just silently sees zeros where there are interactions. ``InteractionStore``
+upholds it: it owns the interaction array, and each of its write methods adds the region to these boxes *before* it
+writes (together with the undo pre-image). Clearing happens only where the channels are zeroed (reset, new image).
 ``NNINTERACTIVE_VALIDATE_INTERACTION_REGIONS=1`` makes every skipped read verify that the skipped voxels are zero
 (slow; the tests run with it).
 

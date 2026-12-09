@@ -629,8 +629,8 @@ class nnInteractiveInferenceSession:
         crop_and_pad_into_buffer(
             cache_image, cache_bbox, self.preprocessed_image[0], to_device=self._to_device, copy_into=copy_into
         )
-        # The in-image region goes straight into the cache (for blosc2 one channel at a time; see
-        # _interactions_region_into), so no temporary of the whole region is made on either side.
+        # The in-image region goes straight into the cache (see InteractionStore.read_into), so no temporary of the
+        # whole region is made on either side.
         valid = self._clip_bbox_to_shape(cache_bbox, spatial_shape)
         if valid is not None:
             tgt = bounding_box_to_slice(self._bbox_to_local(valid, cache_bbox))
