@@ -32,7 +32,7 @@ from nnInteractive.utils.inference_helpers import (
     parse_channel_pair,
     version_to_tuple,
 )
-from nnInteractive.utils.interaction_regions import InteractionRegions
+from nnInteractive.inference.interaction_store import InteractionStore, restore_pre_image
 from nnInteractive.utils.rounding import round_to_nearest_odd
 from nnInteractive.utils.staging import get_stager
 
@@ -184,23 +184,10 @@ class nnInteractiveInferenceSession:
         self.license: Optional[str] = None
 
         # image specific
-        # blosc2.NDArray or dense torch.Tensor (see interactions_storage).
-        #
-        # !!! EVERY WRITE TO self.interactions MUST CALL self._record_interactions_region(channel, region) FIRST !!!
-        # (or be covered by an earlier call for a region containing it, within the same interaction). It does two
-        # things: saves the pre-image for undo, and adds the region to self._interaction_regions. Network inputs
-        # and the refinement cache copy ONLY the parts of a crop inside those regions and zero the rest
-        # (_interactions_region_into). A write without that call is therefore not just un-undoable: the network
-        # silently gets zeros instead of the written interaction, and nothing raises. Writes that only scale
-        # existing values or zero them (renormalization, reset, undo) cannot add nonzero voxels and are covered
-        # anyway. Run tests/test_interaction_regions.py after changing anything that writes interactions.
-        self.interactions = None
-        # Per channel, boxes covering every voxel that can be nonzero (utils/interaction_regions.py). Grows in
-        # _record_interactions_region, cleared only where the channels are zeroed. Created per image.
-        self._interaction_regions: Optional[InteractionRegions] = None
-        # Reusable, pre-faulted float16 buffer to decompress blosc2 interaction crops into (Path B).
-        # Allocated per image in _initialize_interactions; None for the dense-tensor backend.
-        self._interactions_read_buffer = None
+        # The interaction channels and everything that must stay consistent with them (tracked nonzero regions, dirty
+        # channels, undo pre-images) live in an InteractionStore, created per image (_initialize_interactions). The
+        # array can only be changed through the store's methods, which keep the bookkeeping themselves.
+        self._store: Optional[InteractionStore] = None
         self.preprocessed_image: torch.Tensor = None
         self.target_buffer: Union[np.ndarray, torch.Tensor] = None
         # Bbox (in original-image coordinates) of the most recent target_buffer write.
@@ -216,9 +203,6 @@ class nnInteractiveInferenceSession:
         # See _begin_undo_log / _record_interactions_region / undo.
         self.supports_undo: bool = enable_undo
         self._undo_log: Optional[dict] = None
-        # Interaction channels that may be nonzero (written since the interactions were last zeroed).
-        # Operations that rewrite whole channels (renormalization, initial seg) only need to save these.
-        self._dirty_channels: set = set()
 
         # this will be set when loading the model (initialize_from_trained_model_folder)
         self.pad_mode_data = self.preferred_scribble_thickness = self.point_interaction = None
@@ -420,61 +404,8 @@ class nnInteractiveInferenceSession:
             bbox.append([int(nonzero[0]), int(nonzero[-1]) + 1])
         return bbox
 
-    def _blosc2_nonzero_chunk_boxes(self, channels) -> List[tuple]:
-        """Slicers of the chunks of the blosc2 interactions in ``channels`` that may hold nonzero values, from the
-        chunk metadata alone (nothing is decompressed). blosc2 stores a chunk of zeros, from blosc2.zeros or written
-        later, as a special chunk without data, and those are left out. Interactions are sparse: on a
-        8x1100x512x512 image with a few prompts and a segmentation, ~150 of 9216 chunks."""
-        arr = self.interactions
-        grid = [-(-s // c) for s, c in zip(arr.shape, arr.chunks)]
-        empty = (blosc2.SpecialValue.ZERO, blosc2.SpecialValue.UNINIT)
-        boxes = []
-        for info in arr.schunk.iterchunks_info():
-            if info.special in empty:
-                continue
-            idx = np.unravel_index(info.nchunk, grid)
-            if idx[0] in channels:
-                boxes.append(tuple(slice(i * c, min((i + 1) * c, s)) for i, c, s in zip(idx, arr.chunks, arr.shape)))
-        return boxes
-
     def _compute_prev_seg_positive_bbox(self) -> Optional[List[List[int]]]:
-        prev_seg_ch = self._get_prev_seg_channel()
-        spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
-
-        occupancy_x = np.zeros(spatial_shape[0], dtype=bool)
-        occupancy_y = np.zeros(spatial_shape[1], dtype=bool)
-        occupancy_z = np.zeros(spatial_shape[2], dtype=bool)
-        if not isinstance(self.interactions, torch.Tensor):
-            # blosc2: only the chunks that are not all zeros (19x faster than reading the whole channel on a
-            # 1100x512x512 image with one segmented object)
-            for box in self._blosc2_nonzero_chunk_boxes({prev_seg_ch}):
-                slab = np.asarray(self.interactions[box])[0] > 0.5
-                if not slab.any():
-                    continue
-                occupancy_x[box[1]] |= np.any(slab, axis=(1, 2))
-                occupancy_y[box[2]] |= np.any(slab, axis=(0, 2))
-                occupancy_z[box[3]] |= np.any(slab, axis=(0, 1))
-            return self._occupancies_to_bbox((occupancy_x, occupancy_y, occupancy_z))
-        chunk_depth = 64
-        for d0 in range(0, spatial_shape[0], chunk_depth):
-            d1 = min(spatial_shape[0], d0 + chunk_depth)
-            slab = np.asarray(self.interactions[(prev_seg_ch, slice(d0, d1), slice(None), slice(None))]) > 0.5
-            if not slab.any():
-                continue
-            occupancy_x[d0:d1] |= np.any(slab, axis=(1, 2))
-            occupancy_y |= np.any(slab, axis=(0, 2))
-            occupancy_z |= np.any(slab, axis=(0, 1))
-        return self._occupancies_to_bbox((occupancy_x, occupancy_y, occupancy_z))
-
-    @staticmethod
-    def _occupancies_to_bbox(occupancies) -> Optional[List[List[int]]]:
-        bbox = []
-        for occ in occupancies:
-            indices = np.flatnonzero(occ)
-            if len(indices) == 0:
-                return None
-            bbox.append([int(indices[0]), int(indices[-1]) + 1])
-        return bbox
+        return self._store.bbox_above(self._get_prev_seg_channel(), 0.5)
 
     def _get_dilation_channels_for_resample(self) -> List[int]:
         dilation_channels = set()
@@ -501,10 +432,10 @@ class nnInteractiveInferenceSession:
         raise ValueError(msg)
 
     def _get_non_prev_seg_channels(self) -> List[int]:
-        if self.interactions is None:
+        if self._store is None:
             return []
         prev_seg_channel = self._get_prev_seg_channel()
-        channels = list(range(self.interactions.shape[0]))
+        channels = list(range(self._store.shape[0]))
         if prev_seg_channel in channels:
             channels.remove(prev_seg_channel)
         return channels
@@ -521,7 +452,7 @@ class nnInteractiveInferenceSession:
         that touches the whole interactions tensor, but it fires only rarely (on the order of every hundred
         interactions).
         """
-        if self.interactions is None:
+        if self._store is None:
             return
         if self.current_interaction_intensity <= self._fp16_max_value:
             return
@@ -532,59 +463,10 @@ class nnInteractiveInferenceSession:
             )
             return
         scale = self._interaction_renorm_target / self.current_interaction_intensity
-        # fp16 scaling is not exactly invertible, so undo needs the channels' pre-image. Scaling cannot turn a zero
-        # nonzero, so it needs no new interaction regions; with undo on, recording whole channels marks them whole
-        # anyway (conservative, and this fires only every few hundred prompts).
-        self._record_interactions_channels(channels_to_scale)
-        if isinstance(self.interactions, torch.Tensor):
-            for ch in channels_to_scale:
-                self.interactions[ch] *= scale
-        else:
-            # blosc2: zeros stay zeros, so only the chunks that are not all zeros are scaled, with the same fp16
-            # arithmetic as interactions[ch] *= scale (49x faster for 7 sparse 1100x512x512 channels: 12.8 -> 0.26 s)
-            for box in self._blosc2_nonzero_chunk_boxes(set(channels_to_scale)):
-                values = self.interactions[box]
-                values *= scale
-                self.interactions[box] = values
+        # fp16 scaling is not exactly invertible, so undo needs the channels' pre-image: the store saves it. Scaling
+        # cannot turn a zero nonzero, so the tracked regions stay as they are.
+        self._store.scale(channels_to_scale, scale)
         self.current_interaction_intensity = self._interaction_renorm_target
-
-    def _interactions_inplace_maximum(self, channel_idx: int, int_slicer, new_values) -> None:
-        """In-place element-wise maximum for a subregion of a channel."""
-        full_slicer = (channel_idx, *int_slicer)
-        if isinstance(self.interactions, torch.Tensor):
-            # Dense torch backend: operate in place without a numpy round-trip.
-            self._record_interactions_region(channel_idx, int_slicer)
-            if not isinstance(new_values, torch.Tensor):
-                new_values = torch.as_tensor(new_values)
-            view = self.interactions[full_slicer]
-            torch.maximum(view, new_values.to(view.dtype), out=view)
-            return
-        if isinstance(new_values, torch.Tensor):
-            new_values = new_values.cpu().numpy().astype(np.float16)
-        current_sub = np.asarray(self.interactions[full_slicer])
-        # the region is decompressed anyway for the read-modify-write: its pre-image is compressed from it
-        self._record_interactions_region(channel_idx, int_slicer, current=current_sub)
-        np.maximum(current_sub, new_values, out=current_sub)
-        self.interactions[full_slicer] = current_sub
-
-    def _write_interactions_channel(self, channel_idx: int, value, bbox: Optional[List[List[int]]] = None) -> None:
-        """Write ``value`` into interaction channel ``channel_idx`` over ``bbox`` (``value`` has the bbox's shape;
-        default: the whole channel). Handles torch→numpy for blosc2."""
-        spatial = (slice(None),) * (self.interactions.ndim - 1) if bbox is None else bounding_box_to_slice(bbox)
-        self._record_interactions_region(channel_idx, spatial)
-        key = channel_idx if bbox is None else (channel_idx, *spatial)
-        if not isinstance(value, torch.Tensor):
-            value = torch.as_tensor(value)
-        if isinstance(self.interactions, torch.Tensor):
-            self.interactions[key] = value.to(self.interactions.dtype)
-            return
-        if value.dtype == torch.float64:
-            # torch converts float64 to float16 through float32 and so rounds twice; numpy rounds once
-            self.interactions[key] = value.cpu().numpy().astype(np.float16)
-            return
-        # Cast with torch (multithreaded), not numpy's astype, which converts to float16 element by element: ~0.45 s
-        # instead of a few tens of ms for a 262 Mvox mask, most of add_initial_seg_interaction. Same values.
-        self.interactions[key] = value.to(torch.float16).cpu().numpy()
 
     def _to_device(self, tensor: torch.Tensor) -> torch.Tensor:
         """Copy a CPU tensor (typically a non-contiguous crop) to the compute device.
@@ -611,170 +493,15 @@ class nnInteractiveInferenceSession:
             return
         stager.copy_into(src, dst)
 
-    def _blosc2_staging_available(self) -> bool:
-        """blosc2 crops can be decompressed straight into the pinned staging buffer (CUDA, pinned memory usable)."""
-        return isinstance(self.interactions, blosc2.NDArray) and get_stager(self.device) is not None
+    @property
+    def interactions(self):
+        """The stored interaction channels (dense tensor or blosc2 array), for inspection only. Every change goes
+        through self._store (InteractionStore); writing into this array bypasses its bookkeeping."""
+        return None if self._store is None else self._store.array
 
-    def _blosc2_channel_to_device(
-        self, channel: int, valid: list[list[int]], out: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Decompress one channel of the blosc2 interactions over the in-image region ``valid`` ([[lb, ub]] * 3)
-        directly into the pinned staging buffer and on to the device, slab by slab, overlapping decompression
-        with the transfer (utils/staging.py, PinnedStager.fill_to). No host copy of the region is made. Returns a
-        contiguous fp16 tensor of shape [ub - lb for each axis] on self.device, or writes into ``out`` if given
-        (which may be a strided region of a larger tensor, e.g. the refinement cache)."""
-        shape = [ub - lb for lb, ub in valid]
-        if out is None:
-            out = torch.empty(shape, dtype=torch.float16, device=self.device)
-        lbs = [lb for lb, _ in valid]
-
-        def fill(view: np.ndarray, lo: tuple, hi: tuple) -> None:
-            # lo/hi: the block of ``out`` to produce, local to ``valid``
-            start = (channel, *[lb + i for lb, i in zip(lbs, lo)])
-            stop = (channel + 1, *[lb + i for lb, i in zip(lbs, hi)])
-            self.interactions.read_into(view[None], tuple(slice(a, b) for a, b in zip(start, stop)))
-
-        get_stager(self.device).fill_to(out, fill)
-        return out
-
-    def _interactions_region_into(self, channels: Tuple[int, int], valid: List[List[int]], dst: torch.Tensor) -> None:
-        """Copy interaction channels ``channels[0]:channels[1]`` over the in-image region ``valid`` ([[lb, ub]] * 3)
-        into ``dst`` (shape ``[n_channels, *region]``, on the compute device or the CPU, possibly a strided view
-        such as the interior of a zero-padded buffer or a region of the refinement cache). ``dst``'s prior content
-        does not matter: every voxel is written. ``dst`` never aliases the stored interactions, so callers may
-        modify it in place.
-
-        The one place that reads interaction regions (network inputs, refinement cache, refinement planning).
-        Only the parts of ``valid`` that can be nonzero (``self._interaction_regions``) are copied; the rest of
-        ``dst`` is zero-filled where it lives. The interactions are mostly zeros, so this moves a fraction of the
-        bytes (and, for blosc2, decompresses a fraction). Channels whose regions cover all of ``valid`` are
-        copied in one go as before.
-        """
-        if dst.numel() == 0:
-            return
-        c0, c1 = channels
-        if not self.SKIP_ZERO_INTERACTION_REGIONS:
-            self._copy_interactions_region_into(channels, valid, dst)
-            return
-        valid = [[int(lb), int(ub)] for lb, ub in valid]
-        parts = [self._interaction_regions.parts_in(c, valid) for c in range(c0, c1)]
-        full = [len(p) == 1 and p[0] == valid for p in parts]
-        i = 0
-        while i < c1 - c0:
-            if full[i]:
-                # a run of fully covered channels: one copy, as without region skipping
-                j = i
-                while j < c1 - c0 and full[j]:
-                    j += 1
-                self._copy_interactions_region_into((c0 + i, c0 + j), valid, dst[i:j])
-                i = j
-                continue
-            out = dst[i]
-            out.zero_()
-            for part in parts[i]:
-                local = bounding_box_to_slice(self._bbox_to_local(part, valid))
-                self._copy_interactions_region_into((c0 + i, c0 + i + 1), part, out[local][None])
-            i += 1
-        if self.VALIDATE_INTERACTION_REGIONS:
-            self._validate_skipped_interaction_regions(channels, valid, dst)
-
-    def _interactions_region_is_zero(self, channel: int, valid: List[List[int]]) -> bool:
-        """True if ``channel`` is zero everywhere in ``valid`` according to the tracked regions, so a caller can skip
-        reading and processing it. Validated like _interactions_region_into when VALIDATE_INTERACTION_REGIONS."""
-        if not self.SKIP_ZERO_INTERACTION_REGIONS or self._interaction_regions.parts_in(channel, valid):
-            return False
-        if self.VALIDATE_INTERACTION_REGIONS:
-            zeros = torch.zeros([1, *self._bbox_size(valid)], dtype=torch.float16, device=self.device)
-            self._validate_skipped_interaction_regions((channel, channel + 1), valid, zeros)
-        return True
-
-    def _validate_skipped_interaction_regions(
-        self, channels: Tuple[int, int], valid: List[List[int]], result: torch.Tensor
-    ) -> None:
-        """Debug check (VALIDATE_INTERACTION_REGIONS): ``result`` must equal a full copy of the region. If not, some
-        write to the interactions did not call _record_interactions_region and the network would have seen zeros."""
-        expected = torch.empty(result.shape, dtype=torch.float16, device=result.device)
-        self._copy_interactions_region_into(channels, valid, expected)
-        if not torch.equal(expected, result):
-            for i, c in enumerate(range(*channels)):
-                if not torch.equal(expected[i], result[i]):
-                    raise AssertionError(
-                        f"Interaction channel {c} is nonzero outside its tracked regions within {valid} "
-                        f"(regions: {self._interaction_regions.boxes(c)}). A write to self.interactions did not call "
-                        f"_record_interactions_region first; the network would have seen zeros there."
-                    )
-
-    def _copy_interactions_region_into(
-        self, channels: Tuple[int, int], valid: List[List[int]], dst: torch.Tensor
-    ) -> None:
-        """Copy interaction channels ``channels[0]:channels[1]`` over ``valid`` into ``dst`` as they are stored,
-        without looking at the tracked regions (see _interactions_region_into, which callers should use).
-
-        For every backend:
-        - dense tensor: the CPU view is copied into ``dst`` (through the pinned staging buffer for the device).
-        - blosc2 to the device with pinned staging: each channel is decompressed straight into pinned memory and
-          on to ``dst`` (_blosc2_channel_to_device), no host copy of the region.
-        - blosc2 into a CPU ``dst``: all channels in one call, decompressed straight into ``dst``
-          (``NDArray.read_into``), also where it is a strided view.
-        - blosc2 to the device without pinned staging: one channel at a time, decompressed into the reusable read
-          buffer (when it fits) and copied from there.
-        ``dst`` never aliases the stored interactions, so callers may modify it in place.
-        """
-        if dst.numel() == 0:
-            return
-        c0, c1 = channels
-        spatial = bounding_box_to_slice(valid)
-        to_compute_device = dst.device.type == self.device.type
-
-        def copy(src: torch.Tensor, out: torch.Tensor) -> None:
-            if to_compute_device:
-                self._copy_into_device(src, out)
-            else:
-                out.copy_(src)
-
-        if isinstance(self.interactions, torch.Tensor):
-            copy(self.interactions[(slice(c0, c1), *spatial)], dst)
-            return
-        if to_compute_device and self._blosc2_staging_available():
-            for i, c in enumerate(range(c0, c1)):
-                self._blosc2_channel_to_device(c, valid, out=dst[i])
-            return
-        if dst.device.type == "cpu":
-            self.interactions.read_into(dst.numpy(), (slice(c0, c1), *spatial))
-            return
-        shape = [ub - lb for lb, ub in valid]
-        n = int(np.prod(shape, dtype=np.int64))
-        buffer = self._interactions_read_buffer
-        for i, c in enumerate(range(c0, c1)):
-            if buffer is not None and n <= buffer.size:
-                # a view into the shared read buffer: consumed by the (synchronous) copy before the next channel
-                region = buffer[:n].reshape(1, *shape)
-                self.interactions.read_into(region, (slice(c, c + 1), *spatial))
-                region = region[0]
-            else:
-                region = np.asarray(self.interactions[(c, *spatial)])
-            copy(torch.from_numpy(region), dst[i])
-
-    def _read_interactions_region(self, channel: int, valid: List[List[int]]) -> torch.Tensor:
-        """Interaction channel ``channel`` over the in-image region ``valid`` as a tensor on the compute device,
-        for READ-ONLY use: for the dense backend on a CPU session it is a view of the stored interactions."""
-        if isinstance(self.interactions, torch.Tensor) and self.interactions.device.type == self.device.type:
-            return self.interactions[(channel, *bounding_box_to_slice(valid))]
-        out = torch.empty([ub - lb for lb, ub in valid], dtype=torch.float16, device=self.device)
-        self._interactions_region_into((channel, channel + 1), valid, out[None])
-        return out
-
-    def _paste_interactions(
-        self, channel: int, source: torch.Tensor, bbox: List[List[int]], record_undo: bool = True
-    ) -> None:
-        """Paste ``source`` into interaction channel ``channel`` at ``bbox`` (may extend past the image; the
-        in-image part is written). ``record_undo``: save the pre-image of the written region first. Only pass
-        False when the caller has already recorded a region covering this write."""
-        if record_undo:
-            slicer = self._bbox_to_clipped_slicer(bbox, self.interactions.shape[1:])
-            if slicer is not None:
-                self._record_interactions_region(channel, slicer)
-        paste_tensor(self.interactions, source, bbox, channel_idx=channel)
+    @property
+    def _interaction_regions(self):
+        return None if self._store is None else self._store.regions
 
     def _paste_prediction_to_target_buffer(
         self, prediction: torch.Tensor, bbox: List[List[int]], record_undo: bool = True
@@ -801,18 +528,15 @@ class nnInteractiveInferenceSession:
         self._last_paste_bbox = bbox
 
     def _record_paste_pre_images_ahead(self, bbox: List[List[int]]) -> Optional[tuple]:
-        """Save the undo pre-images of a later paste of a prediction at ``bbox`` (prev_seg channel and target
-        buffer, as _paste_interactions / _paste_prediction_to_target_buffer would) ahead of time, while the GPU is
-        busy. Returns what _drop_undo_records needs to remove them again if that paste does not happen, or None if
-        nothing was saved (then the pastes must save their own)."""
+        """Save the undo pre-images of a later paste of a prediction at ``bbox`` (prev_seg channel and target buffer)
+        ahead of time, while the GPU is busy. Returns what _drop_undo_records needs to remove them again if that paste
+        does not happen, or None if nothing was saved (then the pastes save their own)."""
         if self._undo_log is None or self.device.type != "cuda":
             return None
         if isinstance(self.target_buffer, torch.Tensor) and self.target_buffer.device.type != "cpu":
             return None  # its pre-image would wait for the GPU
-        undo_state = (len(self._undo_log["records"]), set(self._dirty_channels))
-        slicer = self._bbox_to_clipped_slicer(bbox, self.interactions.shape[1:])
-        if slicer is not None:
-            self._record_interactions_region(self._get_prev_seg_channel(), slicer)
+        undo_state = (len(self._undo_log["records"]), self._store.speculation_mark())
+        self._store.save_pre_image(self._get_prev_seg_channel(), bbox)
         if self.target_buffer is not None:
             slicer = self._bbox_to_clipped_slicer(bbox, self.target_buffer.shape)
             if slicer is not None:
@@ -821,9 +545,9 @@ class nnInteractiveInferenceSession:
 
     def _drop_undo_records(self, undo_state: tuple) -> None:
         """Remove the undo records saved since ``undo_state`` (see _record_paste_pre_images_ahead)."""
-        n_records, dirty_channels = undo_state
+        n_records, mark = undo_state
         del self._undo_log["records"][n_records:]
-        self._dirty_channels = dirty_channels
+        self._store.speculation_rollback(mark)
 
     def _clipped_last_paste_bbox(self) -> Optional[List[List[int]]]:
         """Return ``_last_paste_bbox`` clipped to the target buffer's spatial bounds, or None.
@@ -902,7 +626,7 @@ class nnInteractiveInferenceSession:
         cache_interactions = torch.empty(
             (self.num_interaction_channels, *cache_shape), dtype=torch.float16, device=cache_device
         )
-        spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
+        spatial_shape = self._store.spatial_shape
         self._zero_out_of_image_cache_border_(cache_image, cache_bbox, spatial_shape)
         self._zero_out_of_image_cache_border_(cache_interactions, cache_bbox, spatial_shape)
 
@@ -918,9 +642,7 @@ class nnInteractiveInferenceSession:
         valid = self._clip_bbox_to_shape(cache_bbox, spatial_shape)
         if valid is not None:
             tgt = bounding_box_to_slice(self._bbox_to_local(valid, cache_bbox))
-            self._interactions_region_into(
-                (0, self.num_interaction_channels), valid, cache_interactions[(slice(None), *tgt)]
-            )
+            self._store.read_into((0, self.num_interaction_channels), valid, cache_interactions[(slice(None), *tgt)])
         # .type comparison: torch.device("cuda") != torch.device("cuda:0"), but both mean "the
         # compute device" here (_select_refinement_cache_device only returns self.device or cpu).
         # Must stay consistent with the same check in _refine_coarse_with_local_cache, which
@@ -1133,15 +855,12 @@ class nnInteractiveInferenceSession:
         self.preprocess_future = None
 
         self._undo_log = None
-        self._dirty_channels = set()
 
         del self.preprocessed_image
         del self.target_buffer
-        del self.interactions
         self.preprocessed_image = None
         self.target_buffer = None
-        self.interactions = None
-        self._interaction_regions = None
+        self._store = None
         self.current_interaction_intensity = 1.0
         empty_cache(self.device)
         self.original_image_shape = None
@@ -1158,28 +877,6 @@ class nnInteractiveInferenceSession:
         n_voxels = int(np.prod(spatial_shape, dtype=np.int64))
         return "blosc2" if n_voxels > self.AUTO_TENSOR_MAX_VOXELS else "tensor"
 
-    def _new_interactions_array(self, shape, compression_nthreads: int):
-        """Allocate a zeroed interaction array using the resolved backend.
-
-        "tensor" selects a dense CPU float16 torch.Tensor (more RAM, lower per-access
-        overhead); "blosc2" uses a compact blosc2 in-memory NDArray.
-        """
-        if self._interactions_storage_resolved == "tensor":
-            # Deliberately NOT pinned. Only crops of this tensor ever go to the GPU, and those are
-            # non-contiguous views that cannot DMA from pinned memory directly; they are staged through a
-            # small fixed pinned buffer instead (utils/staging.py). Pinning the whole tensor bought no
-            # speed but cost RAM: torch's caching host allocator rounds pinned blocks up to a power of two
-            # and never returns freed blocks to the OS, so RAM grew with every image of a new size.
-            return torch.zeros(shape, dtype=torch.float16, device="cpu")
-        return blosc2.zeros(
-            shape,
-            dtype=np.float16,
-            chunks=(1, *[min(64, s) for s in shape[1:]]),
-            blocks=(1, *[min(32, s) for s in shape[1:]]),
-            cparams=self._blosc2_cparams(compression_nthreads),
-            dparams=self._blosc2_dparams(),
-        )
-
     def _initialize_interactions(self, image_torch: torch.Tensor):
         shape = (self.num_interaction_channels, *image_torch.shape[1:])
         self._interactions_storage_resolved = self._resolve_interactions_storage(shape[1:])
@@ -1191,37 +888,21 @@ class nnInteractiveInferenceSession:
                 else "blosc2 in-memory compression"
             )
             print(f"Initialize interactions with {backend}{' (auto)' if via_auto else ''}")
-        self.interactions = self._new_interactions_array(shape, min(self.torch_n_threads, os.cpu_count()))
-        self._dirty_channels = set()
-        self._interaction_regions = InteractionRegions(shape[0])  # all channels are zero
-        self._interactions_shape = shape
-        self._interactions_read_buffer = self._new_interactions_read_buffer(shape)
-
-    def _new_interactions_read_buffer(self, shape) -> Optional[np.ndarray]:
-        """Pre-faulted buffer to decompress blosc2 interaction crops into (Path B), or None.
-
-        Interaction crops are read one channel at a time (_interactions_region_into), so the buffer holds ONE
-        channel of the largest network-input crop: the patch size scaled by the maximum autozoom factor, capped to
-        the image size. Only allocated for the blosc2 backend on a device without pinned staging memory: with
-        staging, crops are decompressed straight into it, and CPU sessions decompress them straight into their
-        destination (``NDArray.read_into``). The dense-tensor backend returns views and needs no buffer.
-        """
-        if self._interactions_storage_resolved != "blosc2":
-            return None
-        if self._blosc2_staging_available():
-            # blosc2 crops are decompressed straight into the pinned staging buffer (_blosc2_channel_to_device)
-            return None
-        if self.device.type == "cpu":
-            # every crop lands on the CPU and is decompressed straight into its destination (_interactions_region_into)
-            return None
-        max_valid = [
-            min(round(p * self.MAX_AUTOZOOM_FACTOR), s)
-            for p, s in zip(self.configuration_manager.patch_size, shape[1:])
-        ]
-        n = int(np.prod(max_valid, dtype=np.int64))
-        buffer = np.empty(n, dtype=np.float16)
-        buffer[:] = 0  # first-touch the pages once, up front
-        return buffer
+        self._store = InteractionStore(
+            shape,
+            self._interactions_storage_resolved,
+            device=self.device,
+            copy_into_device=self._copy_into_device,
+            cparams=self._blosc2_cparams,
+            dparams=self._blosc2_dparams,
+            compress_pre_image=self._compress_pre_image,
+            undo_records=lambda: None if self._undo_log is None else self._undo_log["records"],
+            compression_nthreads=min(self.torch_n_threads, os.cpu_count()),
+            # the largest network-input crop: the patch size scaled by the maximum autozoom factor
+            max_crop_shape=[round(p * self.MAX_AUTOZOOM_FACTOR) for p in self.configuration_manager.patch_size],
+            skip_zero_regions=self.SKIP_ZERO_INTERACTION_REGIONS,
+            validate_regions=self.VALIDATE_INTERACTION_REGIONS,
+        )
 
     @torch.inference_mode()
     def _background_set_image(self, image: np.ndarray, image_properties: dict):
@@ -1287,19 +968,9 @@ class nnInteractiveInferenceSession:
         """
         if not _preserve_undo:
             self._undo_log = None
-        if self.interactions is not None:
-            if isinstance(self.interactions, torch.Tensor):
-                # Same image -> same shape, so reuse the existing dense buffer and just zero it
-                # instead of reallocating.
-                self.interactions.zero_()
-            else:
-                del self.interactions
-                self.interactions = self._new_interactions_array(
-                    self._interactions_shape, min(self.torch_n_threads, os.cpu_count())
-                )
-        self._dirty_channels = set()
-        if self._interaction_regions is not None:
-            self._interaction_regions.clear()  # every channel was just zeroed
+        if self._store is not None:
+            # saves what it zeroes if an undo log is active (add_initial_seg_interaction)
+            self._store.clear()
         self.current_interaction_intensity = 1.0
 
         if self.target_buffer is not None:
@@ -1352,10 +1023,8 @@ class nnInteractiveInferenceSession:
             return
         self._undo_log = {
             "current_interaction_intensity": self.current_interaction_intensity,
-            "dirty_channels": set(self._dirty_channels),
-            # undo() can bring back interactions that were zeroed meanwhile (reset by add_initial_seg_interaction):
-            # their regions must come back too (see undo).
-            "interaction_regions": self._interaction_regions.copy(),
+            # dirty channels and tracked regions: undo() can bring back interactions that were zeroed meanwhile
+            "interactions": self._store.undo_snapshot(),
             "queued": (list(self.new_interaction_centers), list(self.new_interaction_zoom_out_factors)),
             "records": [],
         }
@@ -1407,60 +1076,6 @@ class nnInteractiveInferenceSession:
         clipped = nnInteractiveInferenceSession._clip_bbox_to_shape(bbox, spatial_shape)
         return None if clipped is None else bounding_box_to_slice(clipped)
 
-    def _record_interactions_region(self, channel: int, spatial_slicer: tuple, current=None) -> None:
-        """MUST be called before every write to ``interactions[channel][spatial_slicer]`` (see the comment at
-        ``self.interactions`` in __init__). Does two things, also when undo is disabled:
-
-        - adds the region to ``self._interaction_regions``, the record of where each channel can be nonzero. Network
-          inputs copy only those regions (_interactions_region_into); a write that skips this call is invisible to
-          the network.
-        - saves the pre-image of the region for undo (only with an undo log).
-
-        ``spatial_slicer`` must lie inside the image (as the write sites guarantee). ``current``: the region's
-        current values if the caller already holds them (a blosc2 read-modify-write), so they are not
-        decompressed a second time. A channel that has not been written since it was last zeroed gets no copy
-        (pre-image None): the region is all zeros, and undo zeroes it."""
-        clean = channel not in self._dirty_channels
-        self._dirty_channels.add(channel)
-        self._interaction_regions.add(channel, self._slicer_to_bbox(spatial_slicer, self.interactions.shape[1:]))
-        if self._undo_log is None:
-            return
-        spatial_slicer = tuple(spatial_slicer)
-        if any(len(range(*sl.indices(int(n)))) == 0 for sl, n in zip(spatial_slicer, self.interactions.shape[1:])):
-            return  # nothing will be written
-        key = (channel, *spatial_slicer)
-        if clean:
-            pre_image = None
-        elif current is not None:
-            pre_image = self._compress_pre_image(current)
-        elif isinstance(self.interactions, torch.Tensor):
-            pre_image = self._compress_pre_image(self.interactions[key])
-        else:
-            # blosc2: NDArray.slice builds the compressed copy chunk by chunk (whole chunks are copied without
-            # recompression), instead of decompressing the whole region into one host temporary first.
-            pre_image = self.interactions.slice(key, cparams=self._blosc2_cparams(), dparams=self._blosc2_dparams())
-        self._undo_log["records"].append(("interactions", channel, spatial_slicer, pre_image))
-
-    def _record_interactions_channels(self, channels: List[int], array_replaced: bool = False) -> None:
-        """Save the pre-image of whole interaction channels before a global operation rewrites them. Channels
-        that cannot be nonzero are skipped. ``array_replaced``: the operation swaps in a new blosc2 array
-        instead of writing into the current one (reset_interactions), so the current one can be kept as is."""
-        if self._undo_log is None:
-            return
-        if not isinstance(self.interactions, torch.Tensor) and array_replaced:
-            # blosc2, array about to be swapped out: keep the current one itself (free; covers all channels).
-            self._undo_log["records"].append(("interactions_array", None, None, self.interactions))
-            return
-        channels = [c for c in channels if c in self._dirty_channels]
-        if len(channels) == 0:
-            return
-        if not isinstance(self.interactions, torch.Tensor):
-            # blosc2: a copy of the compressed array is far cheaper than decompressing channels.
-            self._undo_log["records"].append(("interactions_array", None, None, self.interactions.copy()))
-            return
-        for c in channels:
-            self._record_interactions_region(c, (slice(None),) * (self.interactions.ndim - 1))
-
     def _record_target_region(self, spatial_slicer: tuple) -> None:
         """Save the pre-image of ``target_buffer[spatial_slicer]`` before it is written."""
         if self._undo_log is None or self.target_buffer is None:
@@ -1472,39 +1087,10 @@ class nnInteractiveInferenceSession:
         self._undo_log["records"].append(("target", None, spatial_slicer, self._compress_pre_image(region)))
 
     def _restore_undo_record(self, record) -> None:
-        kind, channel, spatial_slicer, pre_image = record
-        if kind == "interactions_array":
-            self.interactions = pre_image
-            return
-        if kind == "target":
-            dst, slicer = self.target_buffer, spatial_slicer
+        if record[0] == "target":
+            restore_pre_image(self.target_buffer, record[2], record[3])
         else:
-            dst, slicer = self.interactions, (channel, *spatial_slicer)
-        if pre_image is None:
-            # the region was all zeros
-            if isinstance(dst, torch.Tensor):
-                dst[slicer].zero_()
-            else:
-                dst[slicer] = 0
-            return
-        # pre-images are blosc2 arrays (_compress_pre_image, _record_interactions_region)
-        if isinstance(dst, np.ndarray):
-            # numpy target buffer: decompress straight into the region, no temporary
-            pre_image.read_into(dst[slicer])
-            return
-        if not isinstance(dst, torch.Tensor):
-            # blosc2 interactions
-            dst[slicer] = self._decompress_pre_image(pre_image)
-            return
-        view = dst[slicer]
-        if view.device.type == "cpu":
-            # decompress straight into the region (contiguous or not), no temporary
-            pre_image.read_into(view.numpy())
-        else:
-            values = self._decompress_pre_image(pre_image)
-            if not isinstance(values, torch.Tensor):
-                values = torch.from_numpy(values)
-            view.copy_(values)
+            self._store.undo_restore(record)
 
     @staticmethod
     def _slicer_to_bbox(spatial_slicer: tuple, spatial_shape) -> List[List[int]]:
@@ -1574,12 +1160,7 @@ class nnInteractiveInferenceSession:
                 diff_bbox = self._offset_bboxes([local_diff], target_hull)[0]
 
         self.current_interaction_intensity = log["current_interaction_intensity"]
-        # A superset is safe: restored channels may be nonzero again.
-        self._dirty_channels |= log["dirty_channels"]
-        # Same for the regions: the restored interactions were covered by the regions at the start of the undone
-        # interaction (which may have been cleared since, e.g. by the reset in add_initial_seg_interaction), and
-        # everything else by the current ones. The union covers both.
-        self._interaction_regions.update(log["interaction_regions"])
+        self._store.undo_finish(log["interactions"])
         # Predictions still pending before the undone interaction stay pending (their prompts are still there).
         centers, zoom_out_factors = log["queued"]
         self.new_interaction_centers, self.new_interaction_zoom_out_factors = list(centers), list(zoom_out_factors)
@@ -1660,9 +1241,7 @@ class nnInteractiveInferenceSession:
         self._prepare_new_interaction_intensity()
 
         # place bbox (clipped to the image above)
-        slicer = bounding_box_to_slice(transformed_bbox_coordinates)
-        self._record_interactions_region(channel, slicer)
-        self.interactions[(channel, *slicer)] = self.current_interaction_intensity
+        self._store.fill(channel, transformed_bbox_coordinates, self.current_interaction_intensity)
 
         if run_prediction:
             return self._predict()
@@ -1687,15 +1266,11 @@ class nnInteractiveInferenceSession:
             self._prepare_new_interaction_intensity()
 
             interaction_channel = point_pos_channel if include_interaction else point_neg_channel
-            self.point_interaction.place_point(
-                rounded_coordinates,
-                self.interactions,
-                channel_idx=interaction_channel,
-                intensity_scale=self.current_interaction_intensity,
-                before_write=lambda target_slices, current: self._record_interactions_region(
-                    target_slices[0], target_slices[1:], current=current
-                ),
+            patch = self.point_interaction.point_patch(
+                rounded_coordinates, self._store.spatial_shape, intensity_scale=self.current_interaction_intensity
             )
+            if patch is not None:
+                self._store.maximum(interaction_channel, *patch)
             if run_prediction:
                 return self._predict()
             return None
@@ -1755,7 +1330,7 @@ class nnInteractiveInferenceSession:
                 new_values = image_t.numpy()[bounding_box_to_slice(local_bbox)].astype(np.float16)
                 if self.current_interaction_intensity != 1:
                     new_values *= self.current_interaction_intensity
-                self._interactions_inplace_maximum(interaction_channel, bounding_box_to_slice(write_bbox), new_values)
+                self._store.maximum(interaction_channel, bounding_box_to_slice(write_bbox), new_values)
                 del new_values
             del image_t
 
@@ -1831,9 +1406,8 @@ class nnInteractiveInferenceSession:
 
         self._finish_preprocessing_and_initialize_interactions()
         with self._undoable_interaction():
-            # This whole initial-seg op is one undoable step. It zeroes every interaction channel and overwrites
-            # the entire target buffer, so their pre-images are saved whole (only channels that can be nonzero).
-            self._record_interactions_channels(list(range(self.num_interaction_channels)), array_replaced=True)
+            # This whole initial-seg op is one undoable step. It zeroes every interaction channel (the store saves
+            # what it zeroes) and overwrites the entire target buffer, whose pre-image is saved whole.
             if self.target_buffer is not None:
                 self._record_target_region((slice(None),) * self.target_buffer.ndim)
             self.reset_interactions(_preserve_undo=True)
@@ -1855,9 +1429,7 @@ class nnInteractiveInferenceSession:
             # (_mask_nonzero_bbox, ~26 ms at 779 Mvox) costs less than the full-channel write it replaces (~150 ms).
             seg_bbox = self._mask_nonzero_bbox(initial_seg)
             if seg_bbox is not None:
-                self._write_interactions_channel(
-                    interaction_channel, initial_seg[bounding_box_to_slice(seg_bbox)], bbox=seg_bbox
-                )
+                self._store.write(interaction_channel, initial_seg[bounding_box_to_slice(seg_bbox)], bbox=seg_bbox)
 
             empty_cache(self.device)
             if run_prediction:
@@ -1968,9 +1540,9 @@ class nnInteractiveInferenceSession:
             GUI/clients that cannot share the underlying buffer can use this to copy only the changed
             sub-volume instead of the whole array. Returns None when no prediction ran (nothing queued).
         """
-        if not isinstance(self.interactions, torch.Tensor):
+        if not self._store.dense:
             # cratio is a blosc2-only diagnostic; the dense tensor backend has no compression.
-            print("Current cratio", self.interactions.cratio)
+            print("Current cratio", self._store.cratio)
 
         assert self.pad_mode_data == "constant", "pad modes other than constant are not implemented here"
         assert len(self.new_interaction_centers) == len(self.new_interaction_zoom_out_factors)
@@ -2049,7 +1621,7 @@ class nnInteractiveInferenceSession:
 
             if zoom_out_factor == 1:
                 # simply place pred in the prev_seg channel and target buffer
-                self._paste_interactions(prev_seg_channel, pred.half(), scaled_bbox, record_undo=paste_undo is None)
+                self._store.paste(prev_seg_channel, pred.half(), scaled_bbox)
                 self._paste_prediction_to_target_buffer(pred, scaled_bbox, record_undo=paste_undo is None)
                 print("No refinement necessary")
             else:
@@ -2099,7 +1671,7 @@ class nnInteractiveInferenceSession:
         # never a view of the stored interactions, so they can be normalized in place below.
         # The interactions share the image's spatial shape, so the padding is identical.
         pad_interaction = pad_image
-        valid = [[max(lb, 0), min(ub, s)] for (lb, ub), s in zip(scaled_bbox, self.interactions.shape[1:])]
+        valid = [[max(lb, 0), min(ub, s)] for (lb, ub), s in zip(scaled_bbox, self._store.spatial_shape)]
         interior = tuple(slice(pl, pl + ub - lb) for (pl, _), (lb, ub) in zip(pad_interaction, valid))
         needs_padding = any(x for pair in pad_interaction for x in pair)
 
@@ -2114,12 +1686,12 @@ class nnInteractiveInferenceSession:
 
             def channel_to_padded(c: int) -> torch.Tensor:
                 """Interaction channel c of the crop on the device, zero-padded to the scaled patch, [1, *scaled]."""
-                self._interactions_region_into((c, c + 1), valid, padded[(slice(None), *interior)])
+                self._store.read_into((c, c + 1), valid, padded[(slice(None), *interior)])
                 return padded
 
             # A channel that is zero in the whole crop (most of them, typically) is neither read nor resampled:
             # nearest/area resampling and max-pool dilation of zeros are exactly zero.
-            if self._interactions_region_is_zero(prev_seg_channel, valid):
+            if self._store.is_zero(prev_seg_channel, valid):
                 previous_prediction = torch.zeros(patch_size, dtype=torch.float16, device=self.device)
             else:
                 previous_prediction = interpolate(
@@ -2133,7 +1705,7 @@ class nnInteractiveInferenceSession:
                 [num_interaction_ch, *patch_size], dtype=torch.float16, device=self.device
             )
             for i in range(num_interaction_ch):
-                if self._interactions_region_is_zero(i, valid):
+                if self._store.is_zero(i, valid):
                     interactions_tensor[i].zero_()
                     continue
                 ch = channel_to_padded(i)
@@ -2161,7 +1733,7 @@ class nnInteractiveInferenceSession:
             interactions_tensor = alloc(
                 [self.num_interaction_channels, *scaled_patch_size], dtype=torch.float16, device=self.device
             )
-            self._interactions_region_into(
+            self._store.read_into(
                 (0, self.num_interaction_channels), valid, interactions_tensor[(slice(None), *interior)]
             )
             # previous_prediction is a channel of the interactions crop that was just transferred: copy it on
@@ -2211,7 +1783,7 @@ class nnInteractiveInferenceSession:
         # border refinement patch also sees. Feeding coarse foreground into that padding would change the
         # refined border vs. how the coarse pass itself was fed (prev_seg is 0-padded in _build_network_input),
         # so we clip coarse_bbox to the image and slice coarse_pred to match, leaving out-of-image voxels at 0.
-        spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
+        spatial_shape = self._store.spatial_shape
         inject_bbox = self._clip_bbox_to_shape(coarse_bbox, spatial_shape)
         if inject_bbox is not None:
             pred_slicer = bounding_box_to_slice(self._bbox_to_local(inject_bbox, coarse_bbox))
@@ -2238,9 +1810,8 @@ class nnInteractiveInferenceSession:
         # are taken there. With a CPU cache every patch waits for its prediction (copied back into the cache), so
         # the GPU would be idle after the loop: take them during the forward passes instead.
         undo_steps = []
-        hull_slicer = self._bbox_to_clipped_slicer(cache_bbox, spatial_shape)
-        if hull_slicer is not None:
-            undo_steps.append(lambda: self._record_interactions_region(prev_seg_channel, hull_slicer))
+        if self._clip_bbox_to_shape(cache_bbox, spatial_shape) is not None:
+            undo_steps.append(lambda: self._store.save_pre_image(prev_seg_channel, cache_bbox))
         if self.target_buffer is not None:
             target_hull_slicer = self._bbox_to_clipped_slicer(cache_bbox, self.target_buffer.shape)
             if target_hull_slicer is not None:
@@ -2300,7 +1871,7 @@ class nnInteractiveInferenceSession:
             local_bbox = self._bbox_to_local(refinement_bbox, cache_bbox)
             local_slicer = bounding_box_to_slice(local_bbox)
             refined_patch = final_prev_seg[local_slicer]
-            self._paste_interactions(prev_seg_channel, refined_patch, refinement_bbox, record_undo=False)
+            self._store.paste(prev_seg_channel, refined_patch, refinement_bbox)
             self._paste_prediction_to_target_buffer(refined_patch, refinement_bbox, record_undo=False)
 
         # Report the full refined ROI (union hull of all bboxes) as the changed region so remote clients copy
@@ -2362,7 +1933,7 @@ class nnInteractiveInferenceSession:
         force_full_refine expands the refinement planning ROI.
         """
         prev_seg_ch = self._get_prev_seg_channel()
-        spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
+        spatial_shape = self._store.spatial_shape
         seen_bbox = self._clip_bbox_to_shape(scaled_bbox, spatial_shape)
         planning_bbox = self._clip_bbox_to_shape(planning_bbox, spatial_shape)
         if seen_bbox is None or planning_bbox is None:
@@ -2378,7 +1949,7 @@ class nnInteractiveInferenceSession:
         pred_slicer = bounding_box_to_slice(pred_bbox)
         local_slicer = bounding_box_to_slice(local_seen_bbox)
 
-        prev_sub = self._read_interactions_region(prev_seg_ch, seen_bbox)
+        prev_sub = self._store.read_region(prev_seg_ch, seen_bbox)
 
         diff_local[local_slicer] = (pred[pred_slicer] != prev_sub).to(diff_local.dtype)
         del prev_sub
@@ -2396,7 +1967,7 @@ class nnInteractiveInferenceSession:
 
     def _mark_prev_seg_in_local_diff(self, diff_local: torch.Tensor, planning_bbox: List[List[int]]) -> None:
         prev_seg_ch = self._get_prev_seg_channel()
-        prev_sub = self._read_interactions_region(prev_seg_ch, planning_bbox)
+        prev_sub = self._store.read_region(prev_seg_ch, planning_bbox)
         diff_local[prev_sub > 0.5] = 1
         del prev_sub
 
@@ -2410,7 +1981,7 @@ class nnInteractiveInferenceSession:
                 [[ci - pi // 2, ci - pi // 2 + pi] for ci, pi in zip(center, self.configuration_manager.patch_size)]
             ]
 
-        spatial_shape = tuple(int(i) for i in self.interactions.shape[1:])
+        spatial_shape = self._store.spatial_shape
         planning_bbox = self._clip_bbox_to_shape(scaled_bbox, spatial_shape)
 
         if force_full_refine:

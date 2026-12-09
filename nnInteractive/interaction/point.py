@@ -71,6 +71,31 @@ class PointInteraction_stub:
         self.point_radius = point_radius
         self.use_distance_transform = use_distance_transform
 
+    def point_patch(self, position: Tuple[int, ...], spatial_shape: Tuple[int, ...], intensity_scale: float = 1.0):
+        """The point around ``position`` as ``(slices, values)``: the in-image region it covers and the values to
+        combine with that region by element-wise maximum. None if the point lies outside the map. Same geometry and
+        values as place_point."""
+        ndim = len(spatial_shape)
+        radius = tuple(sample_scalar(self.point_radius, d, spatial_shape) for d in range(ndim))
+        strel = build_point(radius, self.use_distance_transform, False)
+        if intensity_scale != 1.0:
+            strel = strel * intensity_scale
+        bbox = [
+            [position[i] - strel.shape[i] // 2, position[i] + strel.shape[i] // 2 + strel.shape[i] % 2]
+            for i in range(ndim)
+        ]
+        if any(i[1] < 0 for i in bbox) or any(i[0] > s for i, s in zip(bbox, spatial_shape)):
+            print("Point is outside the interaction map! Ignoring")
+            print(f"Position: {position}")
+            print(f"Interaction map shape: {spatial_shape}")
+            print(f"Point bbox would have been {bbox}")
+            return None
+        slices = tuple(slice(max(0, bbox[i][0]), min(spatial_shape[i], bbox[i][1])) for i in range(ndim))
+        structuring_slices = tuple(
+            slice(max(0, -bbox[i][0]), slices[i].stop - slices[i].start + max(0, -bbox[i][0])) for i in range(ndim)
+        )
+        return slices, strel[structuring_slices]
+
     def place_point(
         self,
         position: Tuple[int, ...],

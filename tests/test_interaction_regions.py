@@ -351,107 +351,43 @@ def test_unregistered_write_is_caught_by_validation(device, planted, path):
     # point channels, so nothing registers this voxel afterwards.
     s._finish_preprocessing_and_initialize_interactions()
     s.interactions[(5, *planted)] = 1
-    with pytest.raises(AssertionError, match="did not call _record_interactions_region"):
+    with pytest.raises(AssertionError, match="without going through InteractionStore"):
         s.add_point_interaction((100, 85, 70), True)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
-# 4. Tripwire: new code that touches self.interactions must be reviewed
+# 4. Tripwire: only InteractionStore touches the array
 # ----------------------------------------------------------------------------------------------------------------------
 
-# Methods of nnInteractiveInferenceSession that mention self.interactions, and why they keep the invariant (every
-# nonzero voxel inside a tracked region). Adding a method here means: I checked that every write it makes to the
-# interactions calls _record_interactions_region for (a region containing) the written region beforehand, within the
-# same interaction, or that it only zeroes/scales/restores values.
-REVIEWED_INTERACTIONS_METHODS = {
-    # write, recording first
-    "_interactions_inplace_maximum": "records the region (also passes the decompressed current values)",
-    "_write_interactions_channel": "records the whole channel",
-    "_add_validated_bbox_interaction": "records the box",
-    "add_point_interaction": "place_point calls before_write -> _record_interactions_region",
-    "_paste_interactions": "records unless record_undo=False (see RECORD_SKIPPING_CALLS)",
-    # write, but cannot create nonzero voxels
-    "_renormalize_interactions_if_needed": (
-        "scales in place (blosc2: only the chunks that are not all zeros; zeros stay zeros); records whole channels "
-        "when undo is on"
-    ),
-    "reset_interactions": "zeroes everything and clears the regions",
-    "_restore_undo_record": "restores pre-images; undo() unions the regions with the ones from before",
-    "_reset_session": "drops the interactions and the regions",
-    "_initialize_interactions": "new zero array, new empty regions",
-    # read only
-    "__init__": "sets it to None",
-    "_compute_prev_seg_positive_bbox": "read",
-    "_blosc2_nonzero_chunk_boxes": "read (chunk metadata only)",
-    "_get_non_prev_seg_channels": "shape",
-    "_blosc2_staging_available": "type check",
-    "_blosc2_channel_to_device": "read",
-    "_copy_interactions_region_into": "read (raw copy, used by _interactions_region_into)",
-    "_read_interactions_region": "read",
-    "_record_paste_pre_images_ahead": "records (adds the region ahead of the paste)",
-    "_build_refinement_local_cache": "shape",
-    "_record_interactions_region": "THE recording function",
-    "_record_interactions_channels": "records whole channels",
-    "_predict": "cratio print",
-    "_build_network_input": "shape",
-    "_refine_coarse_with_local_cache": "shape",
-    "_compute_local_diff_map": "shape",
-    "_plan_refinement_bboxes": "shape",
-}
 
-# Calls that write interactions without recording, because an earlier record in the same interaction covers them.
-RECORD_SKIPPING_CALLS = {
-    # 1x prediction: _record_paste_pre_images_ahead recorded scaled_bbox (paste_undo is not None), else it records
-    ("_predict", "_paste_interactions"): "record_undo=paste_undo is None",
-    # refinement commit: the hull of all refinement boxes (cache_bbox) is recorded in undo_steps before the commit
-    ("_refine_coarse_with_local_cache", "_paste_interactions"): "record_undo=False",
-}
-
-
-def _session_class_ast():
+def test_session_changes_interactions_only_through_the_store():
+    """The session neither uses the raw array (self.interactions is a read-only convenience for outside code) nor
+    reaches into the store's private state. No list of reviewed methods to maintain: there are no exceptions."""
     tree = ast.parse(Path(inspect.getsourcefile(session_module)).read_text())
-    return next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "nnInteractiveInferenceSession")
-
-
-def test_every_method_touching_interactions_is_reviewed():
-    touching = set()
-    for f in _session_class_ast().body:
-        if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for n in ast.walk(f):
-                if isinstance(n, ast.Attribute) and n.attr == "interactions" and getattr(n.value, "id", None) == "self":
-                    touching.add(f.name)
-    unreviewed = touching - set(REVIEWED_INTERACTIONS_METHODS)
-    assert not unreviewed, (
-        f"{sorted(unreviewed)} touch self.interactions. If they write to it, they must call "
-        f"_record_interactions_region for the written region first (see the comment at self.interactions in "
-        f"__init__); then add them to REVIEWED_INTERACTIONS_METHODS."
-    )
-    stale = set(REVIEWED_INTERACTIONS_METHODS) - touching
-    assert not stale, f"{sorted(stale)} no longer touch self.interactions: remove them from the list"
-
-
-def test_every_call_skipping_the_record_is_reviewed():
-    found = set()
-    for f in _session_class_ast().body:
-        if not isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for n in ast.walk(f):
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
-                for kw in n.keywords:
-                    if kw.arg == "record_undo" and not (isinstance(kw.value, ast.Constant) and kw.value.value is True):
-                        found.add((f.name, n.func.attr))
-    interaction_calls = {c for c in found if "interactions" in c[1]}
-    assert interaction_calls == set(RECORD_SKIPPING_CALLS), (
-        f"Calls writing interactions without recording changed: {sorted(interaction_calls ^ set(RECORD_SKIPPING_CALLS))}."
-        f" Such a call is only correct if an earlier _record_interactions_region call in the same interaction covers"
-        f" the written region; check that, then update RECORD_SKIPPING_CALLS."
-    )
+    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):  # the read-only property itself is the one user
+        cls.body = [f for f in cls.body if getattr(f, "name", None) != "interactions"]
+    raw = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute)
+        and n.attr in ("interactions", "array")
+        and (getattr(n.value, "id", None) == "self" or getattr(n.value, "attr", None) == "_store")
+    ]
+    private = [
+        (n.lineno, n.attr)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute) and getattr(n.value, "attr", None) == "_store" and n.attr.startswith("_")
+    ]
+    assert not raw, f"session uses the raw interactions array at lines {raw}"
+    assert not private, f"session uses private store state: {private}"
 
 
 def test_regions_are_created_and_cleared_only_where_channels_are_zeroed():
-    src = Path(inspect.getsourcefile(session_module)).read_text()
-    assert src.count("self._interaction_regions.clear()") == 1  # reset_interactions, right after zeroing
-    assert src.count("self._interaction_regions = InteractionRegions(") == 1  # _initialize_interactions
+    import nnInteractive.inference.interaction_store as store_module
+
+    src = Path(inspect.getsourcefile(store_module)).read_text()
+    assert src.count("self._regions.clear()") == 1  # InteractionStore.clear, right after zeroing
+    assert src.count("self._regions = InteractionRegions(") == 1  # __init__ (new zero array)
     assert box_volume([[0, 2], [0, 3], [0, 4]]) == 24
 
 
