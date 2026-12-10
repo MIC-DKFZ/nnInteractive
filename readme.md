@@ -425,7 +425,7 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 <details>
 <summary>Click to expand the full version history</summary>
 
-### 2.8.0 - unreleased
+### 2.8.0 - 2026-12-10
 
 - **Multi-level undo**: `undo()` reverts the last 10 interactions, one per call. Set the number with `undo_levels` when creating the session. The server takes `--undo-levels` and reports it in `/capabilities`, and the remote client exposes it as `undo_levels`. Each level stores only the compressed regions its interaction overwrote (under 1 MB per level for single-object masks on a 1727×670×673 CT).
 - The interaction channels now live in an `InteractionStore` that registers every write and saves its undo pre-image itself, so no code path can skip either. Outputs are unchanged.
