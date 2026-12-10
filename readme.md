@@ -432,6 +432,7 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 - blosc2 prompt storage: renormalization and the prev_seg bounding-box scan only touch chunks that can hold nonzero values (a 986×512×512 liver CT session with 44 prompts: 55 → 13 s). Crops and undo restores decompress straight into their destination, and CPU sessions no longer allocate a decompression buffer.
 - Refinement patches for large structures are placed reproducibly: the random fallback uses its own seeded generator, so the same prompts give the same result in every run, and the global numpy RNG is left alone.
 - Remote client: the image upload compresses with ZSTD level 1 and also tries SHUFFLE+BYTEDELTA (KiTS float32, 739 MB: 356 → 152 ms at 8 threads, 196 → 189 MB).
+- Docker: the baked server image contains the default model of the model manifest on Hugging Face at build time instead of a fixed model. `--build-arg MODEL_NAME=<id>` still bakes a specific one.
 - Requires Python 3.11+ and blosc2 >= 4.15.0 (with blosc2 < 3.7.0, predictions with the blosc2 prompt storage failed).
 
 ### 2.7.1 - 2026-11-23
