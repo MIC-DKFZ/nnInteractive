@@ -48,7 +48,7 @@ Env vars map to server flags. Extra CLI args after the image name override them.
 
 | Env var | Default | Meaning |
 |---------|---------|---------|
-| `NNINTERACTIVE_MODEL` | _unset_ (lite) / baked id | official model id; fetched/resolved via manifest, fold optional |
+| `NNINTERACTIVE_MODEL` | _unset_ | official model id; fetched/resolved via manifest, fold optional. Unset in a baked image: the model it was built with |
 | `NNINTERACTIVE_MODEL_DIR` | `/model` (lite) / `/opt/nninteractive` (baked) | model root (with `NNINTERACTIVE_MODEL`) or mounted checkpoint folder |
 | `NNINTERACTIVE_HOST` | `0.0.0.0` | bind host |
 | `NNINTERACTIVE_PORT` | `1527` | bind port |
@@ -65,10 +65,10 @@ docker run --gpus all -p 1527:1527 ghcr.io/mic-dkfz/nninteractive-server:latest 
 ## Build
 
 ```bash
-# baked (default model)
+# baked (the manifest's default model at build time)
 docker build -f nnInteractive/inference/server/Dockerfile --target baked -t nninteractive-server:latest .
 
-# baked, specific model
+# baked, a specific model
 docker build -f nnInteractive/inference/server/Dockerfile --target baked \
     --build-arg MODEL_NAME=nnInteractive_v1.0 -t nninteractive-server:v1.0 .
 
@@ -88,4 +88,4 @@ git tag v2.5.1
 git push origin v2.5.1
 ```
 
-Change `MODEL_NAME` in the workflow to ship a different baked checkpoint.
+The baked image contains the default model of the `models.json` manifest on Hugging Face at the time the tag is built (the model the server and the GUIs pick by default). The `<version>-<model>` tag names it. A new default model on Hugging Face therefore ships with the next tag without a code change. Set `MODEL_PIN` in the workflow to bake a specific model instead.

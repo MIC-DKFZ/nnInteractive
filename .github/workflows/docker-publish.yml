@@ -14,8 +14,10 @@ name: Publish Docker image
 #   * baked  -> tags: latest, <version>, <version>-<model>   (weights inside the image)
 #   * lite   -> tags: lite, <version>-lite                   (mount your own weights)
 #
-# The baked model is chosen by MODEL_NAME below. Code version and model version
-# are decoupled: bumping to a new checkpoint is a one-line change here.
+# The baked model is the default model of the models.json manifest on Hugging
+# Face (MIC-DKFZ/nnInteractive) when the tag is built, the same one the server
+# and the GUIs pick by default. A new default there ships with the next tag
+# without a code change. To bake a specific model instead, set MODEL_PIN below.
 #
 # Auth uses the built-in GITHUB_TOKEN (see `permissions:` below) — no stored
 # registry secret to manage. One-time setup: after the first push, open the
@@ -30,9 +32,8 @@ on:
 env:
   # GHCR image names must be lowercase, so the org is mic-dkfz (not MIC-DKFZ).
   IMAGE: ghcr.io/mic-dkfz/nninteractive-server
-  # The model baked into the `baked`/`latest` image. Change this (and re-tag) to
-  # ship a different checkpoint without touching any code.
-  MODEL_NAME: nnInteractive_v1.0
+  # Empty: bake the manifest's default model. Set a model id to bake that one instead.
+  MODEL_PIN: ""
 
 jobs:
   build-and-publish:
@@ -60,6 +61,22 @@ jobs:
             exit 1
           fi
           echo "VERSION=$PKG_VERSION" >> "$GITHUB_ENV"
+
+      # Resolved once here so the baked weights and the <version>-<model> tag agree.
+      - name: Resolve the model to bake in
+        id: model
+        run: |
+          MODEL_ID="$MODEL_PIN"
+          if [ -z "$MODEL_ID" ]; then
+            pip install --quiet huggingface_hub
+            MODEL_ID="$(PYTHONPATH=. python -c 'from nnInteractive.model_management import get_default_model_id; print(get_default_model_id())' | tail -n 1)"
+          fi
+          if [ -z "$MODEL_ID" ]; then
+            echo "::error::Could not resolve the model to bake in."
+            exit 1
+          fi
+          echo "Baked model: $MODEL_ID"
+          echo "id=$MODEL_ID" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -94,10 +111,10 @@ jobs:
           target: baked
           push: true
           build-args: |
-            MODEL_NAME=${{ env.MODEL_NAME }}
+            MODEL_NAME=${{ steps.model.outputs.id }}
           tags: |
             ${{ env.IMAGE }}:latest
             ${{ env.IMAGE }}:${{ env.VERSION }}
-            ${{ env.IMAGE }}:${{ env.VERSION }}-${{ env.MODEL_NAME }}
+            ${{ env.IMAGE }}:${{ env.VERSION }}-${{ steps.model.outputs.id }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

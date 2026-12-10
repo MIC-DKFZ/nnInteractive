@@ -13,8 +13,9 @@
 #   * Manifest flow (NNINTERACTIVE_MODEL set): pass `--model <id>`. The server
 #     resolves/downloads the official model via its manifest, using
 #     NNINTERACTIVE_MODEL_DIR as the model ROOT. Baked images pre-download into
-#     that root, so this resolves fully offline. --fold is optional here (the
-#     server auto-detects the single fold_* folder).
+#     that root and record the model's id in <root>/baked_model_id, which is
+#     used when NNINTERACTIVE_MODEL is unset, so they resolve fully offline.
+#     --fold is optional here (the server auto-detects the single fold_* folder).
 #
 #   * Custom-folder flow (only NNINTERACTIVE_MODEL_DIR set): pass
 #     `--model-dir <folder>` for a checkpoint folder you mounted into the
@@ -22,7 +23,8 @@
 #     NNINTERACTIVE_FOLD must be set (the official checkpoint ships fold_0).
 #
 # Environment variables (with their in-image defaults):
-#   NNINTERACTIVE_MODEL       official model id → manifest flow (lite: unset; baked: the baked id)
+#   NNINTERACTIVE_MODEL       official model id → manifest flow (unset by default; baked images
+#                             then serve the id in $NNINTERACTIVE_MODEL_DIR/baked_model_id)
 #   NNINTERACTIVE_MODEL_DIR   manifest flow: model root; custom flow: the mounted checkpoint folder
 #   NNINTERACTIVE_HOST        bind host (default 0.0.0.0 so the container is reachable)
 #   NNINTERACTIVE_PORT        bind port (default 1527)
@@ -41,6 +43,11 @@ HOST="${NNINTERACTIVE_HOST:-0.0.0.0}"
 PORT="${NNINTERACTIVE_PORT:-1527}"
 
 args=(--host "$HOST" --port "$PORT")
+
+# Baked image: serve the model it was built with, unless NNINTERACTIVE_MODEL picks another one.
+if [ -z "$MODEL" ] && [ -n "$MODEL_DIR" ] && [ -f "$MODEL_DIR/baked_model_id" ]; then
+    MODEL="$(tr -d '[:space:]' < "$MODEL_DIR/baked_model_id")"
+fi
 
 if [ -n "$MODEL" ]; then
     # Manifest flow. NNINTERACTIVE_MODEL_DIR (the model root) is read by the

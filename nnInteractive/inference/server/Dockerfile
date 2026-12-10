@@ -1,6 +1,7 @@
 # nnInteractive inference server image. Two targets:
 #   runtime ("lite") — no weights baked in; mount a checkpoint or fetch by id at run time.
-#   baked            — a model downloaded into the image at build time (MODEL_NAME).
+#   baked            — a model downloaded into the image at build time: the default model of the
+#                      models.json manifest on Hugging Face, or the id given as MODEL_NAME.
 #
 # Build context must be the repo root so the package is installed from source.
 #
@@ -8,8 +9,7 @@
 # Apache-2.0. Baking weights redistributes them — publish baked images accordingly.
 #
 #   docker build -f nnInteractive/inference/server/Dockerfile --target runtime -t nninteractive-server:lite .
-#   docker build -f nnInteractive/inference/server/Dockerfile --target baked \
-#       --build-arg MODEL_NAME=nnInteractive_v1.0 -t nninteractive-server:latest .
+#   docker build -f nnInteractive/inference/server/Dockerfile --target baked -t nninteractive-server:latest .
 
 # --- runtime / lite -------------------------------------------------------
 FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime AS runtime
@@ -47,11 +47,19 @@ ENTRYPOINT ["nninteractive-entrypoint"]
 # --- baked ----------------------------------------------------------------
 FROM runtime AS baked
 
-ARG MODEL_NAME=nnInteractive_v1.0
+# Empty (default): bake the manifest's default model at build time, so a new default on Hugging Face ships with the
+# next build without a code change. Pass --build-arg MODEL_NAME=<id> to bake a specific model.
+ARG MODEL_NAME=
 
-# Download into the image via the package's downloader -> /opt/nninteractive/models/<MODEL_NAME>.
-RUN nninteractive-download-model "${MODEL_NAME}" --model-dir /opt/nninteractive
+# Download into the image via the package's downloader -> /opt/nninteractive/models/<id> (the manifest is cached
+# there too), and record the id in /opt/nninteractive/baked_model_id: the entrypoint serves that model (an ENV
+# cannot take a value computed during the build).
+RUN set -e; \
+    MODEL_ID="${MODEL_NAME:-$(python -c 'from pathlib import Path; from nnInteractive.model_management import get_default_model_id; print(get_default_model_id(Path("/opt/nninteractive")))' | tail -n 1)}"; \
+    test -n "$MODEL_ID"; \
+    nninteractive-download-model "$MODEL_ID" --model-dir /opt/nninteractive; \
+    echo "$MODEL_ID" > /opt/nninteractive/baked_model_id
 
-# Serve it via the manifest flow (model root + id); loads offline, fold auto-detected.
-ENV NNINTERACTIVE_MODEL_DIR=/opt/nninteractive \
-    NNINTERACTIVE_MODEL=${MODEL_NAME}
+# Serve it via the manifest flow (model root + the recorded id, see docker-entrypoint.sh); loads offline, fold
+# auto-detected.
+ENV NNINTERACTIVE_MODEL_DIR=/opt/nninteractive
