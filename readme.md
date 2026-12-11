@@ -425,7 +425,7 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 <details>
 <summary>Click to expand the full version history</summary>
 
-### Unreleased
+### 2.8.1 - unreleased
 
 - AutoZoom builds its zoomed-out network input without materializing the zoomed-out crop of the prompt channels: each prompt channel is read, dilated and downsampled only around the regions that hold prompts, and at the largest zoom (4x) only the image voxels that the downsampling reads are transferred (1/8 of the crop). The difference map that places the refinement patches is opened only around its nonzero voxels. Outputs are unchanged (bit-identical). On a 1727×670×673 CT, building a 4x input takes 34 ms instead of 87–143 ms and at most 0.8 GB instead of 2.2–2.5 GB of GPU memory, prompts that zoom out to 4x take 5–13% less time, and the benchmark prompt sequences 5–8% less. Peak GPU memory per prompt is unchanged (the refinement sets it).
 - The zoomed image buffer is zero-filled only where the crop extends past the image.
