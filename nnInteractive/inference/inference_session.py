@@ -38,6 +38,7 @@ from nnInteractive.inference.undo import UndoHistory
 from nnInteractive.utils.blosc2_settings import Blosc2Settings
 from nnInteractive.utils.rounding import round_to_nearest_odd
 from nnInteractive.utils.sparse_resample import integer_zoom_image_patch, resample_channel
+from nnInteractive.utils.sparse_resample import warm_up as sparse_resample_warm_up
 from nnInteractive.utils.staging import copy_into_device, get_stager
 
 
@@ -1370,7 +1371,8 @@ class nnInteractiveInferenceSession:
           ``_build_network_input`` builds a one-patch input (non-contiguous CPU crops
           through the pinned staging buffer, fp16 interactions, float32 concatenation)
           and the output goes through ``_predict``'s post-network ops (argmax, border
-          change detection, fp16 cast). This allocates the process-wide pinned staging buffer
+          change detection, fp16 cast), and the AutoZoom input path (utils/sparse_resample.py) runs once on
+          tiny inputs. This allocates the process-wide pinned staging buffer
           (~20 ms, utils/staging.py) and loads these ops' CUDA kernels, which CUDA loads
           lazily on first use (``CUDA_MODULE_LOADING=LAZY``, the default; ~15 ms in
           total). Without it both would land on the first prediction.
@@ -1418,6 +1420,9 @@ class nnInteractiveInferenceSession:
             del dummy
             self._detect_change_at_border(pred, previous_prediction)
             pred.half()  # the cast _predict does to paste a one-patch prediction into the prev_seg channel
+            # the AutoZoom input path (utils/sparse_resample.py) and the diff-map bbox on tiny inputs: their kernels
+            sparse_resample_warm_up(self.device, self._copy_into_device, interpolate)
+            self._nonzero_bbox_on_device(pred.half())
         del pred, previous_prediction
         empty_cache(self.device)
         print(f"warmup forward pass complete in {time() - start:.1f}s; the first prediction will be fast")
@@ -1870,9 +1875,11 @@ class nnInteractiveInferenceSession:
         if box is not None:
             radius = 2
             grown = tuple(slice(max(0, lb - radius), min(s, ub + radius)) for (lb, ub), s in zip(box, seen.shape))
-            opened = iterative_3x3_same_padding_pool3d(seen[grown][None, None], kernel_size=5, use_min_pool=True)
-            seen[grown] = iterative_3x3_same_padding_pool3d(opened, kernel_size=5, use_min_pool=False)[0, 0]
-            del opened
+            # written back after each pass, so no two grown-size temporaries coexist
+            for use_min_pool in (True, False):
+                seen[grown] = iterative_3x3_same_padding_pool3d(
+                    seen[grown][None, None], kernel_size=5, use_min_pool=use_min_pool
+                )[0, 0]
 
         return diff_local.to(torch.uint8)
 

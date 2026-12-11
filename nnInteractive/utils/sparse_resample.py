@@ -94,13 +94,16 @@ def _area_emulated(src: torch.Tensor, win: Box, fp: Box, in_shape, out_shape, ou
     dev = src.device
     axes = []
     for (o0, o1), (w0, w1), s, p in zip(fp, win, in_shape, out_shape):
-        i = np.arange(o0, o1, dtype=np.int64)
-        start = (i * s) // p
-        length = -((-(i + 1) * s) // p) - start
-        k = int(length.max())
-        offs = np.arange(k, dtype=np.int64)
-        idx = np.minimum(start[:, None] - w0 + offs[None], w1 - w0 - 1)
-        axes.append(tuple(torch.as_tensor(a, device=dev) for a in (idx, offs[None] < length[:, None], length)) + (k,))
+        # longest window along this axis, on the host (the loop bounds); the index tensors are built on the device,
+        # so no host-to-device copy (a synchronizing pageable transfer) is needed
+        i_h = np.arange(o0, o1, dtype=np.int64)
+        k = int((-((-(i_h + 1) * s) // p) - (i_h * s) // p).max())
+        i = torch.arange(o0, o1, device=dev)
+        start = torch.div(i * s, p, rounding_mode="floor")
+        length = -torch.div(-(i + 1) * s, p, rounding_mode="floor") - start
+        offs = torch.arange(k, device=dev)
+        idx = (start[:, None] - w0 + offs[None]).clamp_(max=w1 - w0 - 1)
+        axes.append((idx, offs[None] < length[:, None], length, k))
     (idx_d, m_d, len_d, kd), (idx_h, m_h, len_h, kh), (idx_w, m_w, len_w, kw) = axes
     od, oh, ow = idx_d.shape[0], idx_h.shape[0], idx_w.shape[0]
     rows = max(1, EMULATION_CHUNK_ELEMENTS // (kd * oh * kh * ow * kw))
@@ -122,11 +125,16 @@ def _area_emulated(src: torch.Tensor, win: Box, fp: Box, in_shape, out_shape, ou
         out[r0:r1].copy_(acc)
 
 
-def nearest_source_indices(in_size: int, out_size: int) -> np.ndarray:
-    """Source index of each output voxel for ``F.interpolate(mode="nearest")`` with an output size (float32 math)."""
+def nearest_source_indices(in_size: int, out_size: int, device: torch.device | None = None):
+    """Source index of each output voxel for ``F.interpolate(mode="nearest")`` with an output size: the kernel's
+    ``min(floor(i * float32(in / out)), in - 1)`` in float32. A numpy array, or a tensor computed on ``device`` (the
+    same IEEE float32 product, no host-to-device copy)."""
     scale = np.float32(in_size) / np.float32(out_size)
-    idx = np.floor(np.arange(out_size, dtype=np.float32) * scale).astype(np.int64)
-    return np.minimum(idx, in_size - 1)
+    if device is None:
+        idx = np.floor(np.arange(out_size, dtype=np.float32) * scale).astype(np.int64)
+        return np.minimum(idx, in_size - 1)
+    idx = (torch.arange(out_size, dtype=torch.float32, device=device) * float(scale)).floor_().long()
+    return idx.clamp_(max=in_size - 1)
 
 
 @torch.inference_mode()
@@ -170,6 +178,7 @@ def resample_channel(
     groups = _plan_groups(boxes, in_shape, out_shape, radius, aligned=not emulate)
     if nearest_out is not None:
         near = [nearest_source_indices(s, p) for s, p in zip(in_shape, out_shape)]
+        near_dev = [nearest_source_indices(s, p, dev) for s, p in zip(in_shape, out_shape)]
     for g in groups:
         win = g["win"]
         tmp = torch.zeros([w1 - w0 for w0, w1 in win], dtype=out.dtype, device=dev)
@@ -177,9 +186,9 @@ def resample_channel(
             read(b, tmp[_local(b, win)])
         if nearest_out is not None:
             sel = []
-            for idx, (w0, w1) in zip(near, win):
+            for idx, idx_dev, (w0, w1) in zip(near, near_dev, win):
                 o0, o1 = int(np.searchsorted(idx, w0, "left")), int(np.searchsorted(idx, w1, "left"))
-                sel.append((o0, o1, torch.as_tensor(idx[o0:o1] - w0, device=dev)))
+                sel.append((o0, o1, idx_dev[o0:o1] - w0))
             if all(o1 > o0 for o0, o1, _ in sel):
                 (d0, d1, i_d), (h0, h1, i_h), (w0_, w1_, i_w) = sel
                 nearest_out[d0:d1, h0:h1, w0_:w1_] = tmp[i_d[:, None, None], i_h[None, :, None], i_w[None, None, :]]
@@ -247,3 +256,31 @@ def integer_zoom_image_patch(
         copy_into(src, dst)
     compact = compact.view(crop.shape[0], *[p * len(b) for p, b in zip(out_shape, bases)])
     return interpolate(compact[None], list(out_shape), mode="trilinear")[0]
+
+
+@torch.inference_mode()
+def warm_up(device: torch.device, copy_into: Callable[[torch.Tensor, torch.Tensor], None], interpolate=F.interpolate):
+    """Run every path of this module once on tiny inputs (aligned and emulated area average, dilation, nearest
+    sampling, integer-zoom image patch), so that their CUDA kernels, which CUDA loads lazily on first use, are loaded
+    before the first AutoZoom step rather than during it."""
+    for in_shape, out_shape in (((12, 12, 12), (8, 8, 8)), ((19, 19, 19), (10, 10, 10))):  # aligned, emulated on CUDA
+        x = torch.zeros(in_shape, dtype=torch.float16, device=device)
+        x[2:4, 3:5, 1:3] = 1
+        out = torch.empty(out_shape, dtype=torch.float16, device=device)
+        resample_channel(
+            [[[2, 4], [3, 5], [1, 3]]],
+            lambda box, dst, x=x: dst.copy_(x[tuple(slice(lb, ub) for lb, ub in box)]),
+            in_shape,
+            out,
+            kernel_size=3,
+            nearest_out=torch.empty_like(out),
+            interpolate=interpolate,
+        )
+    integer_zoom_image_patch(
+        torch.zeros((1, 17, 16, 16), dtype=torch.float32)[:, 1:],
+        [(0, 0)] * 3,
+        (8, 8, 8),
+        device,
+        copy_into,
+        interpolate,
+    )
