@@ -76,7 +76,10 @@ SHAPES = [
 @pytest.mark.parametrize("in_shape,out_shape", SHAPES)
 @pytest.mark.parametrize("wide_values", [False, True])
 @pytest.mark.parametrize("interp", [F.interpolate, session_interpolate], ids=["torch", "session"])
-def test_resample_channel_equals_dense(device, in_shape, out_shape, wide_values, interp):
+@pytest.mark.parametrize("chunk", [None, 5000], ids=["chunk_default", "chunk_mixed"])
+def test_resample_channel_equals_dense(device, in_shape, out_shape, wide_values, interp, chunk, monkeypatch):
+    if chunk is not None:  # on CUDA: large groups take the aligned kernel next to emulated small ones
+        monkeypatch.setattr(sparse_resample, "EMULATION_CHUNK_ELEMENTS", chunk)
     gen = torch.Generator().manual_seed(hash((in_shape, out_shape, wide_values)) % 2**31)
     zoom = max(s / p for s, p in zip(in_shape, out_shape))
     for trial in range(3):

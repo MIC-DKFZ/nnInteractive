@@ -41,7 +41,8 @@ import torch.nn.functional as F
 from nnInteractive.utils.erosion_dilation import iterative_3x3_same_padding_pool3d
 from nnInteractive.utils.interaction_regions import Box
 
-# Above this alignment quantum (output voxels per axis), CUDA computes the area average itself (step 3).
+# Above this alignment quantum (output voxels per axis), CUDA computes the area average itself (step 3) for box groups
+# whose gathered windows fit into one chunk; larger groups use the kernel on an aligned crop.
 MAX_ALIGNED_QUANTUM = 8
 # Bound for the gathered windows of the emulated average (elements; fp16), processed in slabs along depth.
 EMULATION_CHUNK_ELEMENTS = 1 << 24
@@ -173,34 +174,46 @@ def resample_channel(
         return
     radius = (kernel_size - 1) // 2
     dev = out.device
-    quantum = max(p // gcd(s, p) for s, p in zip(in_shape, out_shape))
-    emulate = dev.type == "cuda" and quantum > MAX_ALIGNED_QUANTUM
+    quanta = [p // gcd(s, p) for s, p in zip(in_shape, out_shape)]
+    # Emulation (CUDA only) is planned with exact footprints. A group whose emulation would need more than one chunk
+    # (many small launches) uses the kernel on its aligned footprint instead and keeps only its exact footprint:
+    # outputs there see no other group (footprints are disjoint), the extra outputs are discarded.
+    emulate = dev.type == "cuda" and max(quanta) > MAX_ALIGNED_QUANTUM
+    window_volume = int(np.prod([_ceil_div(s, p) + (s % p != 0) for s, p in zip(in_shape, out_shape)]))
     groups = _plan_groups(boxes, in_shape, out_shape, radius, aligned=not emulate)
     if nearest_out is not None:
         near = [nearest_source_indices(s, p) for s, p in zip(in_shape, out_shape)]
         near_dev = [nearest_source_indices(s, p, dev) for s, p in zip(in_shape, out_shape)]
     for g in groups:
-        win = g["win"]
-        tmp = torch.zeros([w1 - w0 for w0, w1 in win], dtype=out.dtype, device=dev)
+        win, fp = g["win"], g["fp"]
+        emulate_group = emulate and int(np.prod([b - a for a, b in fp])) * window_volume <= EMULATION_CHUNK_ELEMENTS
+        if emulate and not emulate_group:
+            fp_k = [[(a // q) * q, min(p, _ceil_div(b, q) * q)] for (a, b), q, p in zip(fp, quanta, out_shape)]
+            buf = [[(a * s) // p, (b * s) // p] for (a, b), s, p in zip(fp_k, in_shape, out_shape)]
+        else:
+            fp_k, buf = fp, win
+        tmp = torch.zeros([w1 - w0 for w0, w1 in buf], dtype=out.dtype, device=dev)
         for b in g["members"]:
-            read(b, tmp[_local(b, win)])
+            read(b, tmp[_local(b, buf)])
         if nearest_out is not None:
+            # outputs whose source lies in this group's window union (there, tmp holds the true values)
             sel = []
-            for idx, idx_dev, (w0, w1) in zip(near, near_dev, win):
+            for idx, idx_dev, (w0, w1), (b0, _) in zip(near, near_dev, win, buf):
                 o0, o1 = int(np.searchsorted(idx, w0, "left")), int(np.searchsorted(idx, w1, "left"))
-                sel.append((o0, o1, idx_dev[o0:o1] - w0))
+                sel.append((o0, o1, idx_dev[o0:o1] - b0))
             if all(o1 > o0 for o0, o1, _ in sel):
                 (d0, d1, i_d), (h0, h1, i_h), (w0_, w1_, i_w) = sel
                 nearest_out[d0:d1, h0:h1, w0_:w1_] = tmp[i_d[:, None, None], i_h[None, :, None], i_w[None, None, :]]
         if radius:
-            dl = _local(g["dil"], win)
+            dl = _local(g["dil"], buf)
             tmp[dl] = iterative_3x3_same_padding_pool3d(tmp[dl][None, None], kernel_size, release_cache=False)[0, 0]
-        fp = g["fp"]
         dst = out[tuple(slice(o0, o1) for o0, o1 in fp)]
-        if emulate:
-            _area_emulated(tmp, win, fp, in_shape, out_shape, dst)
+        if emulate_group:
+            _area_emulated(tmp, buf, fp, in_shape, out_shape, dst)
         else:
-            dst.copy_(interpolate(tmp[None, None], [o1 - o0 for o0, o1 in fp], mode="area")[0, 0])
+            area = interpolate(tmp[None, None], [o1 - o0 for o0, o1 in fp_k], mode="area")[0, 0]
+            dst.copy_(area[_local(fp, fp_k)])
+            del area
         del tmp
 
 
