@@ -37,6 +37,7 @@ from nnInteractive.inference.target_buffer import TargetBuffer
 from nnInteractive.inference.undo import UndoHistory
 from nnInteractive.utils.blosc2_settings import Blosc2Settings
 from nnInteractive.utils.rounding import round_to_nearest_odd
+from nnInteractive.utils.sparse_resample import resample_channel
 from nnInteractive.utils.staging import copy_into_device, get_stager
 
 
@@ -1583,44 +1584,39 @@ class nnInteractiveInferenceSession:
             patch_size = self.configuration_manager.patch_size
             max_pool_ks = round_to_nearest_odd(zoom_out_factor * 2 - 1)
             dilation_channels = set(self._get_dilation_channels_for_resample()) if max_pool_ks > 1 else set()
-            # One buffer serves all channels: only its interior is ever written, so its zero border stays valid.
-            padded = torch.zeros([1, *scaled_patch_size], dtype=torch.float16, device=self.device)
-
-            def channel_to_padded(c: int) -> torch.Tensor:
-                """Interaction channel c of the crop on the device, zero-padded to the scaled patch, [1, *scaled]."""
-                self._store.read_into((c, c + 1), valid, padded[(slice(None), *interior)])
-                return padded
-
-            # A channel that is zero in the whole crop (most of them, typically) is neither read nor resampled:
-            # nearest/area resampling and max-pool dilation of zeros are exactly zero.
-            if self._store.is_zero(prev_seg_channel, valid):
-                previous_prediction = torch.zeros(patch_size, dtype=torch.float16, device=self.device)
-            else:
-                previous_prediction = interpolate(
-                    channel_to_padded(prev_seg_channel)[None], patch_size, mode="nearest"
-                )[0, 0]
-
-            # Process interaction channels one at a time to avoid materialising the full
-            # [num_ch, scaled_patch_size³] tensor on GPU. Peak VRAM ≈ one channel at scaled size.
-            num_interaction_ch = self.num_interaction_channels
+            # Each interaction channel is read, dilated and downsampled only around the boxes where it can be nonzero
+            # (utils/sparse_resample.py): its crop at the scaled size is never materialized, and only its nonzero
+            # parts are transferred. Bit-identical to dilating and area-downsampling the zero-padded crop (and to
+            # nearest-sampling it for the previous prediction), which is the definition of the network input.
+            # Crop coordinates = global coordinates + offset (the crop's padding before the image starts).
+            offset = [pl - lb for (pl, _), (lb, _) in zip(pad_interaction, valid)]
             interactions_tensor = torch.empty(
-                [num_interaction_ch, *patch_size], dtype=torch.float16, device=self.device
+                [self.num_interaction_channels, *patch_size], dtype=torch.float16, device=self.device
             )
-            for i in range(num_interaction_ch):
-                if self._store.is_zero(i, valid):
-                    interactions_tensor[i].zero_()
-                    continue
-                ch = channel_to_padded(i)
-                if i in dilation_channels:
-                    ch = iterative_3x3_same_padding_pool3d(ch[None], max_pool_ks)[0]
-                interactions_tensor[i : i + 1] = interpolate(ch[None], patch_size, mode="area")[0]
-                del ch
-            del padded
+            previous_prediction = torch.empty(patch_size, dtype=torch.float16, device=self.device)
+            for i in range(self.num_interaction_channels):
+                parts = self._store.nonzero_parts(i, valid)
+                boxes = [[[lb + o, ub + o] for (lb, ub), o in zip(part, offset)] for part in parts]
+
+                def read(box, dst, c=i):
+                    self._store.read_into((c, c + 1), [[lb - o, ub - o] for (lb, ub), o in zip(box, offset)], dst[None])
+
+                resample_channel(
+                    boxes,
+                    read,
+                    scaled_patch_size,
+                    interactions_tensor[i],
+                    kernel_size=max_pool_ks if i in dilation_channels else 1,
+                    nearest_out=previous_prediction if i == prev_seg_channel else None,
+                    interpolate=interpolate,
+                )
 
             # Keep image and interaction tensors in identical spatial frames before concatenation.
             # Interactions use area downsampling (with selective dilation beforehand), image uses trilinear.
             # The image crop goes straight into a zero-padded buffer as well (the interactions share its shape).
-            img_padded = torch.zeros([crop_img.shape[0], *scaled_patch_size], dtype=crop_img.dtype, device=self.device)
+            # Zero-filled only where the crop extends past the image: inside the image the copy writes every voxel.
+            alloc = torch.zeros if needs_padding else torch.empty
+            img_padded = alloc([crop_img.shape[0], *scaled_patch_size], dtype=crop_img.dtype, device=self.device)
             self._copy_into_device(crop_img, img_padded[(slice(None), *interior)])
             crop_img = interpolate(img_padded[None], patch_size, mode="trilinear")[0]
             del img_padded
@@ -1857,16 +1853,38 @@ class nnInteractiveInferenceSession:
         diff_local[local_slicer] = (pred[pred_slicer] != prev_sub).to(diff_local.dtype)
         del prev_sub
 
-        # Open/close the local difference map to reduce the number of refinement patches without materializing
-        # a full-image planning tensor.
-        diff_local[local_slicer] = iterative_3x3_same_padding_pool3d(
-            diff_local[local_slicer][None, None], kernel_size=5, use_min_pool=True
-        )[0, 0]
-        diff_local[local_slicer] = iterative_3x3_same_padding_pool3d(
-            diff_local[local_slicer][None, None], kernel_size=5, use_min_pool=False
-        )[0, 0]
+        # Open the local difference map (erosion, then dilation) to reduce the number of refinement patches. Both
+        # passes run only on the bbox of the differing voxels grown by the kernel radius: outside it every window
+        # holds only zeros (the result is zero, as it already is there), and its zero margin reproduces the
+        # replicate padding at its border, so this equals opening the whole region.
+        seen = diff_local[local_slicer]
+        box = self._nonzero_bbox_on_device(seen)
+        if box is not None:
+            radius = 2
+            grown = tuple(slice(max(0, lb - radius), min(s, ub + radius)) for (lb, ub), s in zip(box, seen.shape))
+            opened = iterative_3x3_same_padding_pool3d(seen[grown][None, None], kernel_size=5, use_min_pool=True)
+            seen[grown] = iterative_3x3_same_padding_pool3d(opened, kernel_size=5, use_min_pool=False)[0, 0]
+            del opened
 
         return diff_local.to(torch.uint8)
+
+    @staticmethod
+    def _nonzero_bbox_on_device(x: torch.Tensor) -> list[list[int]] | None:
+        """Bbox of the nonzero voxels of a 3D tensor with values >= 0, or None if it is all zero. Two passes over
+        ``x`` (max projections) and one host sync for the three profiles."""
+        proj = x.amax(dim=2)
+        profiles = [proj.amax(dim=1) > 0, proj.amax(dim=0) > 0, x.amax(dim=(0, 1)) > 0]
+        del proj
+        flat = torch.cat(profiles).cpu().numpy()
+        out = []
+        start = 0
+        for n in x.shape:
+            nz = np.flatnonzero(flat[start : start + n])
+            start += n
+            if nz.size == 0:
+                return None
+            out.append([int(nz[0]), int(nz[-1]) + 1])
+        return out
 
     def _mark_prev_seg_in_local_diff(self, diff_local: torch.Tensor, planning_bbox: List[List[int]]) -> None:
         prev_seg_ch = self._get_prev_seg_channel()

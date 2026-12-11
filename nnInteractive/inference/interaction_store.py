@@ -307,6 +307,19 @@ class InteractionStore(UndoOwner):
             self._validate_skipped((channel, channel + 1), valid, zeros)
         return True
 
+    def nonzero_parts(self, channel: int, valid: Box) -> list[Box]:
+        """The parts of ``valid`` (global coordinates) where ``channel`` can be nonzero: every nonzero voxel of the
+        channel inside ``valid`` lies in one of them (they may overlap). ``[valid]`` when region skipping is off. With
+        ``validate_regions`` this checks that the channel really is zero in ``valid`` outside them (slow)."""
+        valid = [[int(lb), int(ub)] for lb, ub in valid]
+        if not self.skip_zero_regions:
+            return [valid]
+        if self.validate_regions:
+            scratch = torch.empty([1, *[ub - lb for lb, ub in valid]], dtype=torch.float16, device=self.device)
+            self.read_into((channel, channel + 1), valid, scratch)  # validates the skipped voxels
+            del scratch
+        return self._regions.parts_in(channel, valid)
+
     def read_region(self, channel: int, valid: Box) -> torch.Tensor:
         """``channel`` over ``valid`` on the compute device, for READ-ONLY use (a view of the store for the dense
         backend on a CPU session)."""

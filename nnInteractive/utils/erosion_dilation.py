@@ -28,7 +28,9 @@ def _replicate_pad(x: torch.Tensor, axis: int, before: int, after: int) -> torch
 
 
 @torch.inference_mode()
-def iterative_3x3_same_padding_pool3d(x, kernel_size: int, use_min_pool: bool = False, slab_depth: int = 64):
+def iterative_3x3_same_padding_pool3d(
+    x, kernel_size: int, use_min_pool: bool = False, slab_depth: int = 64, release_cache: bool = True
+):
     """
     3D max (or min) pooling with a kernel_size^3 window, stride 1 and 'same' output size, where the volume is
     extended by replicating its border voxels.
@@ -38,6 +40,8 @@ def iterative_3x3_same_padding_pool3d(x, kernel_size: int, use_min_pool: bool = 
         kernel_size (int): Odd window size, the same for all three dimensions.
         use_min_pool (bool): Min instead of max pooling (erosion instead of dilation).
         slab_depth (int): Number of output slices along D computed at once (bounds the temporaries).
+        release_cache (bool): Return cached device memory afterwards (``empty_cache``); off for small inputs
+            processed in a loop, where the release would cost more than it frees.
 
     Returns:
         Tensor: Output tensor with the same shape as the input.
@@ -54,7 +58,7 @@ def iterative_3x3_same_padding_pool3d(x, kernel_size: int, use_min_pool: bool = 
         return x.clone()
     if x.ndim == 4:
         # unbatched input, as accepted by F.max_pool3d
-        return iterative_3x3_same_padding_pool3d(x[None], kernel_size, use_min_pool, slab_depth)[0]
+        return iterative_3x3_same_padding_pool3d(x[None], kernel_size, use_min_pool, slab_depth, release_cache)[0]
     r = (kernel_size - 1) // 2
     op = torch.minimum if use_min_pool else torch.maximum
     depth = x.shape[2]
@@ -69,5 +73,6 @@ def iterative_3x3_same_padding_pool3d(x, kernel_size: int, use_min_pool: bool = 
             acc = _window_extreme_(_replicate_pad(acc, axis, r, r), axis, kernel_size, op)
         out[:, :, z0:z1] = acc
         del acc
-    empty_cache(x.device)
+    if release_cache:
+        empty_cache(x.device)
     return out
