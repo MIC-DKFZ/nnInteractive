@@ -37,7 +37,7 @@ from nnInteractive.inference.target_buffer import TargetBuffer
 from nnInteractive.inference.undo import UndoHistory
 from nnInteractive.utils.blosc2_settings import Blosc2Settings
 from nnInteractive.utils.rounding import round_to_nearest_odd
-from nnInteractive.utils.sparse_resample import resample_channel
+from nnInteractive.utils.sparse_resample import integer_zoom_image_patch, resample_channel
 from nnInteractive.utils.staging import copy_into_device, get_stager
 
 
@@ -1614,12 +1614,21 @@ class nnInteractiveInferenceSession:
             # Keep image and interaction tensors in identical spatial frames before concatenation.
             # Interactions use area downsampling (with selective dilation beforehand), image uses trilinear.
             # The image crop goes straight into a zero-padded buffer as well (the interactions share its shape).
-            # Zero-filled only where the crop extends past the image: inside the image the copy writes every voxel.
-            alloc = torch.zeros if needs_padding else torch.empty
-            img_padded = alloc([crop_img.shape[0], *scaled_patch_size], dtype=crop_img.dtype, device=self.device)
-            self._copy_into_device(crop_img, img_padded[(slice(None), *interior)])
-            crop_img = interpolate(img_padded[None], patch_size, mode="trilinear")[0]
-            del img_padded
+            # At an integer zoom (4, the largest and costliest step), only the voxels trilinear reads are transferred
+            # (1/8 of the crop at zoom 4; bit-identical, see utils/sparse_resample.py).
+            image_patch = integer_zoom_image_patch(
+                crop_img, pad_image, patch_size, self.device, self._copy_into_device, interpolate
+            )
+            if image_patch is not None:
+                crop_img = image_patch
+            else:
+                # Zero-filled only where the crop extends past the image: inside it the copy writes every voxel.
+                alloc = torch.zeros if needs_padding else torch.empty
+                img_padded = alloc([crop_img.shape[0], *scaled_patch_size], dtype=crop_img.dtype, device=self.device)
+                self._copy_into_device(crop_img, img_padded[(slice(None), *interior)])
+                crop_img = interpolate(img_padded[None], patch_size, mode="trilinear")[0]
+                del img_padded
+            del image_patch
 
             empty_cache(self.device)
         else:

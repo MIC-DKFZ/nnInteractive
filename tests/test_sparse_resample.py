@@ -117,3 +117,32 @@ def test_empty_and_aligned_quantum():
     assert groups[0]["fp"] == [[0, 192]] * 3
     groups = sparse_resample._plan_groups([[[5, 9], [100, 104], [0, 1]]], (288,) * 3, (192,) * 3, 1, aligned=True)
     assert all(o0 % 2 == 0 and o1 % 2 == 0 for o0, o1 in groups[0]["fp"])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("k", [2, 3, 4])
+@pytest.mark.parametrize(
+    "pad", [((0, 0), (0, 0), (0, 0)), ((5, 0), (0, 7), (2, 3)), ((0, 9), (11, 0), (0, 0)), ((1, 0), (0, 0), (0, 2))]
+)
+def test_integer_zoom_image_patch_equals_dense(device, k, pad):
+    from nnInteractive.utils.staging import copy_into_device
+
+    out_shape = [12, 10, 14]
+    full = [k * p for p in out_shape]
+    inside = [s - b - a for s, (b, a) in zip(full, pad)]
+    gen = torch.Generator().manual_seed(k * 1000 + sum(sum(p) for p in pad))
+    image = torch.randn([2, inside[0] + 6, inside[1] + 4, inside[2] + 5], generator=gen) * 300
+    crop = image[:, 3 : 3 + inside[0], 1 : 1 + inside[1], 2 : 2 + inside[2]]  # a strided view, as crop_to_valid gives
+    dense = torch.zeros([2, *full], device=device)
+    dense[(slice(None), *[slice(b, b + n) for (b, _), n in zip(pad, inside)])] = crop.to(device)
+    ref = F.interpolate(dense[None], out_shape, mode="trilinear")[0]
+    for copy_into in (lambda s, d: d.copy_(s.to(d.device)), lambda s, d: copy_into_device(s, d, torch.device(device))):
+        out = sparse_resample.integer_zoom_image_patch(
+            crop, pad, out_shape, torch.device(device), copy_into, session_interpolate
+        )
+        assert torch.equal(out, ref)
+
+
+def test_integer_zoom_image_patch_declines_fractional_zoom():
+    crop = torch.zeros([1, 30, 30, 30])
+    assert sparse_resample.integer_zoom_image_patch(crop, [(0, 0)] * 3, [20, 20, 20], torch.device("cpu"), None) is None

@@ -193,3 +193,57 @@ def resample_channel(
         else:
             dst.copy_(interpolate(tmp[None, None], [o1 - o0 for o0, o1 in fp], mode="area")[0, 0])
         del tmp
+
+
+def integer_zoom_image_patch(
+    crop: torch.Tensor,
+    pad: Sequence[Sequence[int]],
+    out_shape: Sequence[int],
+    device: torch.device,
+    copy_into: Callable[[torch.Tensor, torch.Tensor], None],
+    interpolate: Callable = F.interpolate,
+) -> torch.Tensor | None:
+    """The trilinear downsampling of a zero-padded image crop to ``out_shape``, for an integer zoom, from only the
+    voxels it reads. Returns None if the zoom is not an integer on every axis.
+
+    ``F.interpolate(mode="trilinear")`` (align_corners=False) at an integer factor k reads, along each axis, voxels
+    ``k*d + k/2 - 1`` and ``k*d + k/2`` with weights 1/2 each (k even), or voxel ``k*d + (k-1)/2`` with weight 1 (k
+    odd). A compact tensor holding just those voxels, downsampled by trilinear at factor 2 (or 1), reads the same voxels
+    with the same weights for every output voxel: the result is bit-identical. At the largest zoom (4) the compact
+    tensor has 1/8 of the crop's voxels, so the transfer and the device buffer shrink 8x.
+
+    Args:
+        crop: the in-image part of the crop, ``[C, X, Y, Z]`` (CPU; a view is fine).
+        pad: ``[(before, after), ...]`` per spatial axis: how far the crop extends past the image (zeros there).
+        out_shape: spatial output size.
+        copy_into: ``copy_into(src, dst)`` writes CPU ``src`` into the (strided) device view ``dst``.
+    """
+    full = [c + b + a for c, (b, a) in zip(crop.shape[1:], pad)]
+    if any(s % p for s, p in zip(full, out_shape)):
+        return None
+    ks = [s // p for s, p in zip(full, out_shape)]
+    # per axis: the offsets within each block of k voxels that trilinear reads
+    bases = [[k // 2 - 1, k // 2] if k % 2 == 0 else [(k - 1) // 2] for k in ks]
+    padded = any(b or a for b, a in pad)
+    compact = (torch.zeros if padded else torch.empty)(
+        [crop.shape[0], *[x for p, b in zip(out_shape, bases) for x in (p, len(b))]], dtype=crop.dtype, device=device
+    )
+
+    def axis_part(k, base, before, inside, p):
+        # outputs d whose voxel k*d + base (crop coordinates) lies in the image part [before, before + inside)
+        d0 = max(0, _ceil_div(before - base, k))
+        d1 = min(p, _ceil_div(before + inside - base, k))
+        return d0, d1, k * d0 + base - before
+
+    for j in np.ndindex(*[len(b) for b in bases]):
+        parts = [
+            axis_part(k, b[jj], before, inside, p)
+            for k, b, jj, (before, _), inside, p in zip(ks, bases, j, pad, crop.shape[1:], out_shape)
+        ]
+        if any(d1 <= d0 for d0, d1, _ in parts):
+            continue
+        src = crop[(slice(None), *[slice(s, s + k * (d1 - d0) - (k - 1), k) for (d0, d1, s), k in zip(parts, ks)])]
+        dst = compact[(slice(None), *[x for (d0, d1, _), jj in zip(parts, j) for x in (slice(d0, d1), jj)])]
+        copy_into(src, dst)
+    compact = compact.view(crop.shape[0], *[p * len(b) for p, b in zip(out_shape, bases)])
+    return interpolate(compact[None], list(out_shape), mode="trilinear")[0]
