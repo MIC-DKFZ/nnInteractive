@@ -32,7 +32,8 @@ pre-commit run --all-files
 ```
 
 Tests: `pytest tests/` (CPU, no model download; also runs on CUDA when available). They cover the
-interaction-region tracking and multi-level undo (`tests/test_interaction_regions.py`) and the refinement bbox planning
+interaction-region tracking and multi-level undo (`tests/test_interaction_regions.py`), the sparse AutoZoom resampling
+(`tests/test_sparse_resample.py`) and the refinement bbox planning
 (`tests/test_bboxes.py`: reproducible, leaves the global numpy RNG alone). Run them after touching the interaction store,
 the undo history, the target buffer or anything that reads interaction crops.
 
@@ -134,7 +135,8 @@ Official weights are hosted on HuggingFace at `MIC-DKFZ/nnInteractive`. The sele
 - **`nnInteractive/inference/undo.py`**: `UndoHistory` — one `UndoStep` per interaction, the last `undo_levels` (session argument, default 10; server `--undo-levels`) kept. `InteractionStore` and `TargetBuffer` (`inference/target_buffer.py`, wraps the user's target buffer) register as `UndoOwner`s and save their own pre-images.
 - **`nnInteractive/utils/interaction_regions.py`**: `InteractionRegions` — per interaction channel, a short list of boxes covering every voxel that can be nonzero. `InteractionStore.read_into` copies only those parts of a crop to the GPU and zero-fills the rest (the channels are mostly zeros). Invariant: every nonzero voxel lies inside a box of its channel; the store upholds it. `NNINTERACTIVE_VALIDATE_INTERACTION_REGIONS=1` checks every skipped read
 - **`nnInteractive/utils/bboxes.py`**: Greedy set cover algorithm for generating refinement patch bounding boxes from difference maps; falls back to random sampling when recursion depth exceeds `max_depth`
-- **`nnInteractive/utils/erosion_dilation.py`**: `iterative_3x3_same_padding_pool3d` — used for dilation of point/scribble channels before downsampling (zoom-out) and for morphological opening of the diff map
+- **`nnInteractive/utils/erosion_dilation.py`**: `iterative_3x3_same_padding_pool3d` — used for dilation of point/scribble channels before downsampling (zoom-out) and for morphological opening of the diff map (only on the bbox of its nonzero voxels)
+- **`nnInteractive/utils/sparse_resample.py`**: zoomed (AutoZoom) network input without materializing the scaled crop. `resample_channel` dilates and area-downsamples an interaction channel (and nearest-samples prev_seg) only around the store's boxes: PyTorch's area kernel on crops whose windows coincide with the global ones, or on CUDA, when that alignment would span most of an axis, an exact reproduction of the kernel's arithmetic (float32 sum in depth/height/width order). `integer_zoom_image_patch`: at an integer zoom (4) only the image voxels trilinear reads are transferred (1/8). Both are bit-identical to the dense computation; `tests/test_sparse_resample.py` checks that against `F.interpolate` and would catch a PyTorch kernel change
 - **`nnInteractive/utils/checkpoint_cleansing.py`**: Utility to strip optimizer state and trainer class from checkpoints before release
 - **`nnInteractive/inference/cvpr2025_challenge_baseline/predict.py`**: Reference script for the CVPR 2025 challenge baseline (stateless per-call API wrapper around `nnInteractiveInferenceSession`)
 - **`nnInteractive/supervoxel/`**: Optional separate module for SAM-based supervoxel generation (has its own `pyproject.toml` and installation)

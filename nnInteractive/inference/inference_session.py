@@ -1613,7 +1613,6 @@ class nnInteractiveInferenceSession:
 
             # Keep image and interaction tensors in identical spatial frames before concatenation.
             # Interactions use area downsampling (with selective dilation beforehand), image uses trilinear.
-            # The image crop goes straight into a zero-padded buffer as well (the interactions share its shape).
             # At an integer zoom (4, the largest and costliest step), only the voxels trilinear reads are transferred
             # (1/8 of the crop at zoom 4; bit-identical, see utils/sparse_resample.py).
             image_patch = integer_zoom_image_patch(
