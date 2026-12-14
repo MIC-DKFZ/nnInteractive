@@ -74,6 +74,9 @@ class nnInteractiveInferenceSession:
     # Maximum adaptive zoom-out factor (see _predict). Also bounds the largest interaction crop,
     # which sizes the reusable blosc2 decompression buffer.
     MAX_AUTOZOOM_FACTOR = 4
+    # Refinement patches count as covering only their interior: the patch shrunk by this margin per axis (the context
+    # the network needs around a voxel). Used to plan the patches and to check that one holds the last interaction.
+    REFINEMENT_PATCH_MARGIN = (24, 24, 24)
     # 'auto' interaction storage threshold: images with at most this many spatial voxels
     # (512*512*1024) use the dense tensor backend; larger ones use blosc2 to bound RAM.
     AUTO_TENSOR_MAX_VOXELS = 2**27
@@ -1933,7 +1936,11 @@ class nnInteractiveInferenceSession:
             self._mark_prev_seg_in_local_diff(diff_local, planning_bbox)
 
         local_bboxes = generate_bounding_boxes(
-            diff_local, self.configuration_manager.patch_size, stride="auto", margin=(24, 24, 24), max_depth=3
+            diff_local,
+            self.configuration_manager.patch_size,
+            stride="auto",
+            margin=self.REFINEMENT_PATCH_MARGIN,
+            max_depth=3,
         )
         del diff_local
         empty_cache(self.device)
@@ -1941,9 +1948,45 @@ class nnInteractiveInferenceSession:
         # If no bounding boxes are returned we basically have almost no changes. Still we should at least perform
         # refinement in the bounding box where the interaction was as the user evidently wanted something here.
         if len(local_bboxes) == 0:
+            print("Refinement: no change survived the opening of the diff map, refining around the interaction")
             return last_interaction_fallback_bbox()
 
-        return self._offset_bboxes(local_bboxes, planning_bbox)
+        bboxes = self._offset_bboxes(local_bboxes, planning_bbox)
+        if not force_full_refine:
+            interaction_bbox = self._interaction_patch_if_uncovered(bboxes)
+            if interaction_bbox is not None:
+                print(f"Refinement: none of the {len(bboxes)} planned patches holds the interaction, adding one for it")
+                # Last, so its prediction wins where it overlaps the others: the user asked for a change here.
+                bboxes.append(interaction_bbox)
+        return bboxes
+
+    def _interaction_patch_if_uncovered(self, bboxes: list[list[list[int]]]) -> list[list[int]] | None:
+        """A refinement patch for the last interaction if none of ``bboxes`` holds its center in its interior
+        (see REFINEMENT_PATCH_MARGIN), else None.
+
+        The patches go where the opened diff map changed. A small correction that made AutoZoom zoom out can change
+        the coarse prediction by less than the opening removes, so it plans no patch of its own; if changes elsewhere
+        do survive, the interaction would get no refinement and the user would see no reaction to the prompt.
+
+        The patch keeps the interaction in its interior and is otherwise shifted towards the hull of ``bboxes``: the
+        refinement cache spans that hull, so it grows as little as possible (not at all if the patch fits inside).
+        """
+        center = self.new_interaction_centers[-1]
+        margin = self.REFINEMENT_PATCH_MARGIN
+        for bbox in bboxes:
+            if all(lb + m <= c < ub - m for (lb, ub), c, m in zip(bbox, center, margin)):
+                return None
+        hull = self._union_bboxes(*bboxes)
+        patch = []
+        for c, p, m, (hull_lb, hull_ub) in zip(center, self.configuration_manager.patch_size, margin, hull):
+            # Lower bounds that keep the patch inside the hull (hull larger than the patch) or the hull inside the
+            # patch (hull smaller): either way the hull does not grow along this axis.
+            lo, hi = sorted((hull_lb, hull_ub - p))
+            lb = min(max(c - p // 2, lo), hi)
+            # The interaction must stay in the interior: lb + m <= c < lb + p - m.
+            lb = min(max(lb, c - p + m + 1), c - m)
+            patch.append([lb, lb + p])
+        return patch
 
     def _add_patch_for_point_interaction(self, coordinates):
         self.new_interaction_zoom_out_factors.append(1)
