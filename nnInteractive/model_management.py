@@ -343,7 +343,7 @@ def download_model_cli(argv=None) -> int:
         "model_id",
         nargs="?",
         default=None,
-        help="Model id (e.g. nnInteractive_v1.0). Omit to download the default model.",
+        help="Model id (e.g. nnInteractive_v2.1). Omit to download the default model.",
     )
     parser.add_argument(
         "--model-dir",

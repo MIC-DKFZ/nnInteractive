@@ -64,7 +64,7 @@ from the manifest and you select them **by name**. Models are stored under
 nninteractive-available-models
 
 # Optionally pre-download one by id (the server also downloads on first use)
-nninteractive-download-model nnInteractive_v1.0
+nninteractive-download-model nnInteractive_v2.1
 ```
 
 Both commands (and the server) honor `NNINTERACTIVE_MODEL_DIR` to change where models are
@@ -81,19 +81,19 @@ loaded model. Omit `--model` to use the manifest's **default** model.
 
 ```bash
 nninteractive-server \
-    --model nnInteractive_v1.0 \
+    --model nnInteractive_v2.1 \
     --host 0.0.0.0 \
     --port 1527 \
     --device cuda:0 \
     --api-key "$(openssl rand -hex 32)"
 ```
 
-(To serve a custom checkpoint folder instead, swap `--model nnInteractive_v1.0` for
+(To serve a custom checkpoint folder instead, swap `--model nnInteractive_v2.1` for
 `--model-dir /path/to/checkpoint_folder --fold all`.)
 
 | Flag | Description |
 |---|---|
-| `--model` | Official model id from the manifest (e.g. `nnInteractive_v1.0`), downloaded on first use into `$NNINTERACTIVE_MODEL_DIR` (default `~/.nninteractive`). List ids with `nninteractive-available-models`. Mutually exclusive with `--model-dir`. **If neither `--model` nor `--model-dir` is given, the manifest's default model is used.** |
+| `--model` | Official model id from the manifest (e.g. `nnInteractive_v2.1`), downloaded on first use into `$NNINTERACTIVE_MODEL_DIR` (default `~/.nninteractive`). List ids with `nninteractive-available-models`. Mutually exclusive with `--model-dir`. **If neither `--model` nor `--model-dir` is given, the manifest's default model is used.** |
 | `--model-dir` | Path to a **custom** trained model folder containing `inference_info.json` (or legacy `inference_session_class.json`), `plans.json`, `dataset.json`, and `fold_*/checkpoint_*.pth`. Use this only for checkpoints not in the manifest. Mutually exclusive with `--model`; requires `--fold`. |
 | `--fold` | `0`, `1`, …, or `all`. Only relevant with `--model-dir`. If omitted, the server auto-detects when exactly one `fold_*` folder is present. |
 | `--checkpoint` | Checkpoint filename inside the fold folder. Default: `checkpoint_final.pth`. |
@@ -390,7 +390,7 @@ Pick a strong, random key (anything 32+ random bytes is fine):
 
 ```bash
 export NN_INTERACTIVE_API_KEY="$(openssl rand -hex 32)"
-nninteractive-server --model nnInteractive_v1.0 --host 0.0.0.0 --port 1527
+nninteractive-server --model nnInteractive_v2.1 --host 0.0.0.0 --port 1527
 # (alternatively: pass --api-key "$KEY" on the command line)
 ```
 
@@ -434,7 +434,7 @@ nobody else can claim a session anyway.
 
 ```bash
 nninteractive-server \
-    --model nnInteractive_v1.0 \
+    --model nnInteractive_v2.1 \
     --host 127.0.0.1 --port 1527 \
     --max-sessions 1
 ```
@@ -467,7 +467,7 @@ your GPU, and set an API key:
 
 ```bash
 nninteractive-server \
-    --model nnInteractive_v1.0 \
+    --model nnInteractive_v2.1 \
     --host 0.0.0.0 --port 1527 \
     --max-sessions 4 \
     --api-key "$(openssl rand -hex 32)"

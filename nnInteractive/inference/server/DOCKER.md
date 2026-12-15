@@ -25,7 +25,7 @@ Mount a checkpoint folder (contains `fold_*/`, `dataset.json`, `plans.json`) and
 
 ```bash
 docker run --gpus all -p 1527:1527 \
-    -v /path/to/nnInteractive_v1.0:/model \
+    -v /path/to/nnInteractive_v2.1:/model \
     -e NNINTERACTIVE_FOLD=0 \
     -e NN_INTERACTIVE_API_KEY="$(openssl rand -hex 32)" \
     ghcr.io/mic-dkfz/nninteractive-server:lite
@@ -35,7 +35,7 @@ docker run --gpus all -p 1527:1527 \
 
 ```bash
 docker run --gpus all -p 1527:1527 \
-    -e NNINTERACTIVE_MODEL=nnInteractive_v1.0 \
+    -e NNINTERACTIVE_MODEL=nnInteractive_v2.1 \
     -e NN_INTERACTIVE_API_KEY="$(openssl rand -hex 32)" \
     ghcr.io/mic-dkfz/nninteractive-server:lite
 ```
@@ -70,7 +70,7 @@ docker build -f nnInteractive/inference/server/Dockerfile --target baked -t nnin
 
 # baked, a specific model
 docker build -f nnInteractive/inference/server/Dockerfile --target baked \
-    --build-arg MODEL_NAME=nnInteractive_v1.0 -t nninteractive-server:v1.0 .
+    --build-arg MODEL_NAME=nnInteractive_v2.1 -t nninteractive-server:v2.1 .
 
 # lite
 docker build -f nnInteractive/inference/server/Dockerfile --target runtime -t nninteractive-server:lite .
