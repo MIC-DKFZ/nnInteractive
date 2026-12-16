@@ -432,7 +432,7 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 
 ### Unreleased
 
-- The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. `nnInteractive_v2.1` stays available by name. Documentation and help texts use `nnInteractive_v2.0` in their examples.
+- The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. `nnInteractive_v2.1` can no longer be downloaded. Documentation and help texts use `nnInteractive_v2.0` in their examples.
 
 ### 2.8.2 - 2026-12-16
 
