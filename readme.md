@@ -432,12 +432,11 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 
 ### Unreleased
 
-- The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. `nnInteractive_v2.1` can no longer be downloaded. Documentation and help texts use `nnInteractive_v2.0` in their examples.
+- The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. Documentation and help texts use `nnInteractive_v2.0` in their examples.
 
 ### 2.8.2 - 2026-12-16
 
 - AutoZoom: the refinement now always covers the prompt. When a prompt changes the prediction up to the border of the crop, AutoZoom predicts on a zoomed-out crop and then refines the places where the prediction changed. A small correction could disappear from that change map, because thin changes are removed before the refinement patches are planned. No patch then covered the prompt, and the prompt seemed to have no effect. Now, if none of the planned patches covers the prompt, one more patch is placed around it, inside the area the other patches already cover where possible. This costs one extra 192³ patch prediction (about 70 ms on an RTX 4090) and only happens in that case. All other results are unchanged (bit-identical).
-- Documentation and help texts use `nnInteractive_v2.1`, the new default model, in their examples.
 
 ### 2.8.1 - 2026-12-14
 

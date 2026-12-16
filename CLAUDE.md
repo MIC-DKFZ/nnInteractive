@@ -95,7 +95,7 @@ Session-based inference engine (~2000 lines) that manages state across multiple 
 
 The interaction tensor has shape `[7, D, H, W]` in half precision (but can vary — `num_interaction_channels` is set from `capability['interaction_channels'] + 1`). The layout depends on the model:
 
-| Channel | v2.0 / v2.1 | v1.0 (legacy default) |
+| Channel | v2.0 | v1.0 (legacy default) |
 |---------|-------------|-----------------------|
 | 0 | Previous / initial segmentation | Previous / initial segmentation |
 | 1 | Positive bounding box | Positive bounding box / lasso |
