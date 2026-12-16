@@ -1,7 +1,7 @@
 <img src="imgs/nnInteractive_header_white.png">
 
 
-# Python backend for `nnInteractive: Redefining 3D Promptable Segmentation`
+# Python backend for `nnInteractive: universal 3D segmentation from intuitive 2D prompts`
 
 This repository provides the official Python backend for `nnInteractive`, a state-of-the-art framework for 3D promptable segmentation. It is designed for seamless integration into Python-based workflows—ideal for researchers, developers, and power users working directly with code.
 
@@ -45,7 +45,7 @@ Huge thanks to the community for contributing this integration!
 
 ## What is nnInteractive?
 
-> Isensee, F.\*, Rokuss, M.\*, Krämer, L.\*, Dinkelacker, S., Ravindran, A., Stritzke, F., Hamm, B., Wald, T., Langenberg, M., Ulrich, C., Deissler, J., Floca, R., & Maier-Hein, K. (2025). nnInteractive: Redefining 3D Promptable Segmentation. https://arxiv.org/abs/2503.08373 \
+> Isensee, F.\*, Rokuss, M.\*, Krämer, L.\*, Hamm, B., Dreher, K. K., Dinkelacker, S., Langenberg, M., Ulrich Harsy, C., Deissler, J., Kirchhoff, Y., Gotkowski, K., Koslov, D., Cho, J., Vollmuth, P., Floca, R., & Maier-Hein, K. H. (2026). nnInteractive: universal 3D segmentation from intuitive 2D prompts. https://arxiv.org/abs/2503.08373 \
 > *: equal contribution
 
 Link: [![arXiv](https://img.shields.io/badge/arXiv-2503.08373-b31b1b.svg)](https://arxiv.org/abs/2503.08373)
@@ -53,19 +53,13 @@ Link: [![arXiv](https://img.shields.io/badge/arXiv-2503.08373-b31b1b.svg)](https
 
 ##### Abstract:
 
-Accurate and efficient 3D segmentation is essential for both clinical and research applications. While foundation 
-models like SAM have revolutionized interactive segmentation, their 2D design and domain shift limitations make them 
-ill-suited for 3D medical images. Current adaptations address some of these challenges but remain limited, either 
-lacking volumetric awareness, offering restricted interactivity, or supporting only a small set of structures and 
-modalities. Usability also remains a challenge, as current tools are rarely integrated into established imaging 
-platforms and often rely on cumbersome web-based interfaces with restricted functionality. We introduce nnInteractive, 
-the first comprehensive 3D interactive open-set segmentation method. It supports diverse prompts—including points, 
-scribbles, boxes, and a novel lasso prompt—while leveraging intuitive 2D interactions to generate full 3D 
-segmentations. Trained on 120+ diverse volumetric 3D datasets (CT, MRI, PET, 3D Microscopy, etc.), nnInteractive 
-sets a new state-of-the-art in accuracy, adaptability, and usability. Crucially, it is the first method integrated 
-into widely used image viewers (e.g., Napari, MITK), ensuring broad accessibility for real-world clinical and research 
-applications. Extensive benchmarking demonstrates that nnInteractive far surpasses existing methods, setting a new 
-standard for AI-driven interactive 3D segmentation.
+Quantitative analysis of three-dimensional images usually begins with segmentation.
+Automated models segment what they were trained on, but each new target, species or imaging setup needs its own annotated dataset and model, or manual segmentation of every image.
+Here we present nnInteractive, a single model that turns a few points, scribbles, boxes or lassos placed on any 2D slice into a 3D segmentation.
+Trained on 221 public datasets with 1.37 million annotated objects, it generalizes to unseen structures, species and imaging modalities, and to non-biomedical images.
+On 31 held-out datasets, spanning clinical imaging, other species and microscopy, it outperformed twelve interactive methods with every prompt type they support and reached high-quality segmentations in seconds rather than minutes.
+nnInteractive runs on consumer hardware within napari, MITK, 3D Slicer and OHIF.
+Independent groups have used it to measure structures without dedicated models, build training data for automated models or correct automated segmentations.
 
 <img src="imgs/figure1_method.png" width="1200">
 
@@ -409,11 +403,22 @@ For detailed installation, configuration, and usage instructions, check the [Sup
 ## Citation
 When using nnInteractive, please cite the following paper:
 
-> Isensee, F.\*, Rokuss, M.\*, Krämer, L.\*, Dinkelacker, S., Ravindran, A., Stritzke, F., Hamm, B., Wald, T., Langenberg, M., Ulrich, C., Deissler, J., Floca, R., & Maier-Hein, K. (2025). nnInteractive: Redefining 3D Promptable Segmentation. https://arxiv.org/abs/2503.08373 \
+> Isensee, F.\*, Rokuss, M.\*, Krämer, L.\*, Hamm, B., Dreher, K. K., Dinkelacker, S., Langenberg, M., Ulrich Harsy, C., Deissler, J., Kirchhoff, Y., Gotkowski, K., Koslov, D., Cho, J., Vollmuth, P., Floca, R., & Maier-Hein, K. H. (2026). nnInteractive: universal 3D segmentation from intuitive 2D prompts. https://arxiv.org/abs/2503.08373 \
 > *: equal contribution
 
 Link: [![arXiv](https://img.shields.io/badge/arXiv-2503.08373-b31b1b.svg)](https://arxiv.org/abs/2503.08373)
 
+```bibtex
+@article{isensee2026nninteractive,
+  title   = {nnInteractive: universal 3D segmentation from intuitive 2D prompts},
+  author  = {Isensee, Fabian and Rokuss, Maximilian and Kr{\"a}mer, Lars and Hamm, Benjamin and Dreher, Kris K. and
+             Dinkelacker, Stefan and Langenberg, Moritz and {Ulrich Harsy}, Constantin and Deissler, Jonathan and
+             Kirchhoff, Yannick and Gotkowski, Karol and Koslov, Dimitri and Cho, Jaeyoung and Vollmuth, Philipp and
+             Floca, Ralf and Maier-Hein, Klaus H.},
+  journal = {arXiv preprint arXiv:2503.08373},
+  year    = {2026}
+}
+```
 
 # License
 Note that while this repository is available under Apache-2.0 license (see [LICENSE](./LICENSE)), the [model checkpoint](https://huggingface.co/MIC-DKFZ/nnInteractive) is `Creative Commons Attribution Non Commercial Share Alike 4.0`! 

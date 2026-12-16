@@ -93,16 +93,17 @@ Session-based inference engine (~2000 lines) that manages state across multiple 
 
 ### 7-Channel Interaction Tensor Layout
 
-The interaction tensor has shape `[7, D, H, W]` in half precision (but can vary — `num_interaction_channels` is set from `capability['interaction_channels']`):
-| Channel | Content |
-|---------|---------|
-| 0 | Initial segmentation |
-| 1 | Positive bounding box / Lasso |
-| 2 | Negative bounding box / Lasso |
-| 3 | Positive points |
-| 4 | Negative points |
-| 5 | Positive scribble |
-| 6 | Negative scribble |
+The interaction tensor has shape `[7, D, H, W]` in half precision (but can vary — `num_interaction_channels` is set from `capability['interaction_channels'] + 1`). The layout depends on the model:
+
+| Channel | v2.0 / v2.1 | v1.0 (legacy default) |
+|---------|-------------|-----------------------|
+| 0 | Previous / initial segmentation | Previous / initial segmentation |
+| 1 | Positive bounding box | Positive bounding box / lasso |
+| 2 | Negative bounding box | Negative bounding box / lasso |
+| 3 | Positive lasso | Positive points |
+| 4 | Negative lasso | Negative points |
+| 5 | Positive points / scribble | Positive scribble |
+| 6 | Negative points / scribble | Negative scribble |
 
 ### Capability / Channel Mapping System
 
@@ -128,7 +129,7 @@ Official weights are hosted on HuggingFace at `MIC-DKFZ/nnInteractive`. The sele
 ### Key Modules
 
 - **`nnInteractive/interaction/point.py`**: Point interaction with spherical structuring elements and distance transforms. `build_point()` uses `lru_cache` for structuring element reuse.
-- **`nnInteractive/trainer/nnInteractiveTrainer.py`**: Minimal stub extending nnUNetv2. Used only for architecture reconstruction from checkpoints. Adds 7 extra input channels (`num_input_channels + 7`) on top of image channels.
+- **`nnInteractive/trainer/nnInteractiveTrainer.py`**: Minimal stub extending nnUNetv2. Used only for architecture reconstruction from checkpoints.
 - **`nnInteractive/utils/crop.py`**: Tensor cropping/padding with boundary handling (`crop_and_pad_into_buffer`, `paste_tensor`, `crop_to_valid`, `pad_cropped`)
 - **`nnInteractive/utils/staging.py`**: `PinnedStager` — one 128 MB pinned buffer per process and device, double-buffered, streams crops of any size to the GPU in slabs (`copy_to` / `copy_into`; `fill_to` decompresses blosc2 straight into it). `get_stager()` returns `None` when staging is unavailable (non-CUDA device, Linux 6.11)
 - **`nnInteractive/inference/interaction_store.py`**: `InteractionStore` — owns the interaction channels (dense tensor or blosc2). Its write methods (`fill`, `maximum`, `write`, `paste`, `scale`, `clear`) register the written region and save the undo pre-image themselves before writing; reads go through `read_into`, `is_zero`, `read_region`, `bbox_above`. **The session never writes the raw array** (`session.interactions` is read-only; a tripwire test enforces it).
