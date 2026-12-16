@@ -176,10 +176,10 @@ from nnInteractive.model_management import ensure_model_available, get_default_m
 
 # Use the recommended model — i.e. the manifest's default. Don't hard-code a version here, so you
 # automatically track whatever is currently recommended:
-model_id = get_default_model_id()              # resolves to the recommended id, e.g. "nnInteractive_v2.1"
+model_id = get_default_model_id()              # resolves to the recommended id, e.g. "nnInteractive_v2.0"
 # To pin a specific model instead, set its id by name (see the ids from
 # `nninteractive-available-models` or nnInteractive.model_management.list_models()):
-#   model_id = "nnInteractive_v2.1"
+#   model_id = "nnInteractive_v2.0"
 
 # Resolve the id to a local folder: downloads on first use, reuses it afterwards (offline-friendly).
 model_path = ensure_model_available(model_id)
@@ -342,7 +342,7 @@ Start the server on the GPU box (it downloads the model by name on first use; se
 
 ```bash
 nninteractive-server \
-    --model nnInteractive_v2.1 \
+    --model nnInteractive_v2.0 \
     --host 0.0.0.0 --port 1527 \
     --api-key "$(openssl rand -hex 32)"
 ```
@@ -429,6 +429,10 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 
 <details>
 <summary>Click to expand the full version history</summary>
+
+### Unreleased
+
+- The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. `nnInteractive_v2.1` stays available by name. Documentation and help texts use `nnInteractive_v2.0` in their examples.
 
 ### 2.8.2 - 2026-12-16
 

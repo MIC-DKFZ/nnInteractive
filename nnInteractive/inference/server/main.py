@@ -31,7 +31,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--model",
         default=None,
-        help="Official model id to serve (e.g. nnInteractive_v2.1). Resolved via the model "
+        help="Official model id to serve (e.g. nnInteractive_v2.0). Resolved via the model "
         "manifest and downloaded on first use into $NNINTERACTIVE_MODEL_DIR (default "
         "~/.nninteractive). Run 'nninteractive-available-models' to list ids. Mutually "
         "exclusive with --model-dir; if neither is given, the manifest's default model is used.",
