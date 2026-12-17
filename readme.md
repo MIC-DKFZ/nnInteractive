@@ -32,6 +32,8 @@ Huge thanks to the community for contributing this integration!
 
 ## 📰 News
 
+- **12/2026**: 🆕 **nnInteractive v2.0** is out! Trained on 221 datasets, it beats all 12 compared methods on 31 held-out datasets and is now the default model. See our new [preprint](https://arxiv.org/abs/2503.08373)
+- **10/2026**: 🤖 **nnInteractive Agent**: AI agents like Claude Code and Codex can now segment 3D images with nnInteractive from a plain-language request. See the [technical report](https://arxiv.org/abs/2610.31080) and [code](https://github.com/MIC-DKFZ/nninteractive-agent)
 - **06/2026**: 🐳 The inference server now ships as a **Docker image** — run nnInteractive on a GPU box with a single `docker run`, no install required. See [`DOCKER.md`](nnInteractive/inference/server/DOCKER.md)
 - **05/2026**: 🌐 **Remote GPU inference** (client/server): drive nnInteractive over HTTP from a machine without a GPU via `nnInteractiveRemoteInferenceSession`, with one server hosting multiple concurrent sessions. See [`SERVER_CLIENT.md`](SERVER_CLIENT.md)
 - **11/2025**: 🌐 New community driven **OHIF integration** released by our colleagues at [CCI Bonn](https://ccibonn.ai/). Try nnInteractive directly in OHIF 👉 [OHIF-AI](https://github.com/CCI-Bonn/OHIF-AI)
