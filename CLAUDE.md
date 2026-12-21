@@ -34,7 +34,8 @@ pre-commit run --all-files
 Tests: `pytest tests/` (CPU, no model download; also runs on CUDA when available). They cover the
 interaction-region tracking and multi-level undo (`tests/test_interaction_regions.py`), the sparse AutoZoom resampling
 (`tests/test_sparse_resample.py`) and the refinement bbox planning
-(`tests/test_bboxes.py`: reproducible, leaves the global numpy RNG alone). Run them after touching the interaction store,
+(`tests/test_bboxes.py`: reproducible, leaves the global numpy RNG alone) and the refinement patch fade
+(`tests/test_refinement_fade.py`). Run them after touching the interaction store,
 the undo history, the target buffer or anything that reads interaction crops.
 
 ## Architecture
@@ -160,7 +161,8 @@ The `_predict()` method (decorated with `@torch.inference_mode()`) is highly opt
 1. Runs an initial coarse prediction at `zoom_out_factor`
 2. Detects changes at prediction borders (`_detect_change_at_border`) and iteratively zooms out (up to 4x, growth factor 1.5) if needed
 3. If `zoom_out_factor == 1`: directly pastes prediction into interactions and target buffer
-4. If `zoom_out_factor > 1`: computes a diff map, morphologically opens it, then runs refinement patches via `_refine_coarse()`
+4. If `zoom_out_factor > 1`: computes a diff map, morphologically opens it, then runs refinement patches via `_refine_coarse()`;
+   each patch fades into the result around it over its outer `REFINEMENT_PATCH_MARGIN` voxels (`REFINEMENT_PATCH_FADE`)
 
 ### Platform Workarounds
 

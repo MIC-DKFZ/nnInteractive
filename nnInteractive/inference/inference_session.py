@@ -77,6 +77,13 @@ class nnInteractiveInferenceSession:
     # Refinement patches count as covering only their interior: the patch shrunk by this margin per axis (the context
     # the network needs around a voxel). Used to plan the patches and to check that one holds the last interaction.
     REFINEMENT_PATCH_MARGIN = (24, 24, 24)
+    # Refinement patches fade into what the refinement cache already holds around them (the coarse AutoZoom result, or
+    # the result of earlier patches) instead of overwriting their whole box. Predictions near a patch's border have
+    # the least context and are the least reliable; pasting them whole leaves visible seams along the patch faces.
+    # A patch has weight w = 1 in its interior (REFINEMENT_PATCH_MARGIN), falling linearly to 0 at its border, and the
+    # cache keeps w * p + (1 - w) * value (p: foreground probability), patch by patch in planning order. The next
+    # patch's input and the result use that value thresholded at 0.5. False: the patch's argmax replaces its box.
+    REFINEMENT_PATCH_FADE = True
     # 'auto' interaction storage threshold: images with at most this many spatial voxels
     # (512*512*1024) use the dense tensor backend; larger ones use blosc2 to bound RAM.
     AUTO_TENSOR_MAX_VOXELS = 2**27
@@ -1735,6 +1742,7 @@ class nnInteractiveInferenceSession:
         # then take all of them after the loop, as with the cache on the compute device.
         target_on_gpu = self._target.on_gpu
         undo_in_loop = cache_interactions.device.type == "cpu" and self.device.type == "cuda" and not target_on_gpu
+        fade_weights = self._refinement_fade_weights() if self.REFINEMENT_PATCH_FADE else None
 
         for refinement_bbox in bboxes_ordered:
             local_bbox = self._bbox_to_local(refinement_bbox, cache_bbox)
@@ -1759,11 +1767,32 @@ class nnInteractiveInferenceSession:
                 patch = torch.cat((image_gpu, interactions_gpu), dim=0)
                 del image_gpu, interactions_gpu
 
+            if fade_weights is not None:
+                # patch is a copy on the compute device in both branches above. Its prev_seg channel holds the faded
+                # (soft) value; the network gets it thresholded, as the binary mask it expects.
+                prev_in = patch[image_patch.shape[0] + prev_seg_channel]
+                old = prev_in.float()
+                prev_in.copy_(prev_in > 0.5)
+                del prev_in
+
             # .contiguous(): see _predict — required for torch.compile with possibly non-contiguous input.
-            pred = self.network(patch[None].contiguous())[0].argmax(0).detach()
-            # Convert on the compute device before any transfer: fp16 is 4x smaller than the int64
-            # argmax output.
-            pred = pred.to(dtype=cache_interactions.dtype)
+            if fade_weights is None:
+                pred = self.network(patch[None].contiguous())[0].argmax(0).detach()
+                # Convert on the compute device before any transfer: fp16 is 4x smaller than the int64
+                # argmax output.
+                pred = pred.to(dtype=cache_interactions.dtype)
+            else:
+                logits = self.network(patch[None].contiguous())[0].detach()
+                # foreground probability of the two-class softmax; > 0.5 exactly where the argmax is 1
+                pred = torch.sigmoid((logits[1] - logits[0]).float())
+                del logits
+                # w * p + (1 - w) * old, with w the outer product of the per-axis weights
+                pred.sub_(old)
+                for w in fade_weights:
+                    pred.mul_(w)
+                pred.add_(old)
+                del old
+                pred = pred.to(dtype=cache_interactions.dtype)
             # The paste below waits for this forward pass: the time until then is free for the undo pre-images.
             while undo_in_loop and undo_steps and not torch.cuda.current_stream(self.device).query():
                 undo_steps.pop(0)()
@@ -1786,6 +1815,8 @@ class nnInteractiveInferenceSession:
             local_bbox = self._bbox_to_local(refinement_bbox, cache_bbox)
             local_slicer = bounding_box_to_slice(local_bbox)
             refined_patch = final_prev_seg[local_slicer]
+            if fade_weights is not None:
+                refined_patch = (refined_patch > 0.5).to(final_prev_seg.dtype)
             self._store.paste(prev_seg_channel, refined_patch, refinement_bbox)
             self._paste_prediction_to_target_buffer(refined_patch, refinement_bbox)
 
@@ -1796,6 +1827,25 @@ class nnInteractiveInferenceSession:
 
         del cache_image, cache_interactions, final_prev_seg
         empty_cache(self.device)
+
+    def _refinement_fade_weights(self) -> List[torch.Tensor]:
+        """Weights of a refinement patch per axis, shaped to broadcast over the patch (their product is the voxel
+        weight): 1 in the interior (REFINEMENT_PATCH_MARGIN), falling linearly to 0 at the patch border."""
+        key = (tuple(self.configuration_manager.patch_size), tuple(self.REFINEMENT_PATCH_MARGIN), str(self.device))
+        cached = getattr(self, "_refinement_fade_weights_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        weights = []
+        patch_size = self.configuration_manager.patch_size
+        for axis, (p, m) in enumerate(zip(patch_size, self.REFINEMENT_PATCH_MARGIN)):
+            x = torch.arange(p, dtype=torch.float32, device=self.device) + 0.5  # voxel centres
+            d = torch.clamp(torch.maximum(m - x, x - (p - m)), min=0)  # distance past the interior's edge
+            w = torch.clamp(1 - d / m, min=0) if m > 0 else torch.ones_like(d)
+            shape = [1] * len(patch_size)
+            shape[axis] = p
+            weights.append(w.view(shape))
+        self._refinement_fade_weights_cache = (key, weights)
+        return weights
 
     def _detect_change_at_border(
         self,

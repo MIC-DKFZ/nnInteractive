@@ -435,6 +435,7 @@ Release model folders ship their own `LICENSE` file whose **first line is the li
 ### Unreleased
 
 - The default model on Hugging Face is now `nnInteractive_v2.0`, the model evaluated in the paper. Documentation and help texts use `nnInteractive_v2.0` in their examples.
+- AutoZoom: refinement patches now fade into the result around them instead of overwriting their whole box. The outermost voxels of a 192³ refinement patch have the least context, and their predictions are the least reliable. Pasting each patch whole could leave visible seams, such as flat cuts and box-shaped edges along the patch faces. Now a patch has full weight in its interior and fades linearly to the existing result over its outer 24 voxels. In our tests this removes many of these seams and leaves the Dice score unchanged. It costs about 0.3 ms per refinement patch (a patch takes about 75 ms on an RTX 4090), and peak VRAM is unchanged. Setting `nnInteractiveInferenceSession.REFINEMENT_PATCH_FADE = False` restores the previous behavior.
 
 ### 2.8.2 - 2026-12-16
 
