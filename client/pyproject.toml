@@ -1,6 +1,6 @@
 [project]
 name = "nninteractive-client"
-version = "2.8.2"
+version = "2.9.0"
 requires-python = ">=3.11"
 description = "Lightweight, torch-free remote client for nnInteractive (nnInteractiveRemoteInferenceSession)"
 readme = "readme.md"
