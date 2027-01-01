@@ -18,6 +18,7 @@ from nnunetv2.utilities.find_class_by_name import recursive_find_python_class
 from nnunetv2.utilities.helpers import dummy_context, empty_cache
 from nnunetv2.utilities.label_handling.label_handling import determine_num_input_channels
 from nnunetv2.utilities.plans_handling.plans_handler import PlansManager, ConfigurationManager
+from nnunetv2.utilities.serialization import torch_load_restricted
 from torch import nn
 from torch._dynamo import OptimizedModule
 from torch.nn.functional import interpolate as _torch_interpolate
@@ -2160,8 +2161,8 @@ class nnInteractiveInferenceSession:
             assert len(fldrs) == 1, f"Attempted to infer fold but there is != 1 fold_ folders: {fldrs}"
             fold_folder = fldrs[0]
 
-        checkpoint = torch.load(
-            join(model_training_output_dir, fold_folder, checkpoint_name), map_location=self.device, weights_only=False
+        checkpoint = torch_load_restricted(
+            join(model_training_output_dir, fold_folder, checkpoint_name), map_location=self.device
         )
         self.license = self._load_license(model_training_output_dir, plans, checkpoint)
         print("=" * 80)
